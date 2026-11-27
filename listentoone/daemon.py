@@ -1,0 +1,146 @@
+"""后台服务：按住 Ctrl 说话 -> 识别 -> 匹配 -> 执行动作。"""
+from __future__ import annotations
+
+import logging
+import queue
+import shutil
+import subprocess
+import threading
+import time
+
+from . import actions, audio, matcher
+from .asr import Recognizer
+from .config import Config
+from .injector import create_injector
+from .inputsrc import PushToTalk, create_source
+
+log = logging.getLogger(__name__)
+
+
+def notify(title: str, body: str = "", enabled: bool = True):
+    if not enabled or not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.Popen(["notify-send", "-a", "ListenToOne", "-t", "2500", title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _single_instance():
+    """防止重复启动（例如自启动和手动各开了一个）。"""
+    import fcntl
+    import os
+    import sys
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), f"listentoone-{os.getuid()}.lock")
+    f = open(path, "w")  # noqa: SIM115
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log.error("ListenToOne 语音服务已经在运行了")
+        sys.exit(1)
+    return f
+
+
+class Daemon:
+    def __init__(self, config: Config, dry_run: bool = False):
+        self._lock = _single_instance()
+        self.cfg = config
+        self.dry_run = dry_run
+        s = self.cfg.settings
+        self.recognizer = Recognizer(s["model_path"], 16000)
+        self.recorder = audio.Recorder(s.get("input_device"), 16000)
+        self.injector = None if dry_run else create_injector(s)
+        self.bank = matcher.SampleBank()
+        self.jobs: queue.Queue = queue.Queue()
+        self.ptt = PushToTalk(create_source(s), s.get("trigger_key", "ctrl"),
+                              float(s.get("min_hold", 0.35)),
+                              on_start=self.recorder.start, on_ready=self._on_ready,
+                              on_stop=self._on_stop)
+
+    # --- 回调
+    def _on_ready(self):
+        log.info("🎤 正在听……")
+        if self.cfg.settings.get("beep", True):
+            audio.beep_start()
+
+    def _on_stop(self, valid: bool):
+        clip = self.recorder.stop()
+        if valid:
+            self.jobs.put(clip)
+
+    # --- 主流程
+    def _reload_if_changed(self):
+        if self.cfg.changed_on_disk():
+            try:
+                self.cfg.load()
+                self.ptt.trigger = self.cfg.settings.get("trigger_key", "ctrl")
+                self.ptt.min_hold = float(self.cfg.settings.get("min_hold", 0.35))
+                log.info("配置已重新加载（%d 个选项）", len(self.cfg.options))
+            except Exception as e:  # noqa: BLE001
+                log.error("重新加载配置失败: %s", e)
+
+    def handle(self, clip):
+        self._reload_if_changed()
+        s = self.cfg.settings
+        opts = self.cfg.enabled_options()
+        if not opts:
+            log.warning("还没有任何候选项")
+            return
+        t0 = time.time()
+        phrases = [p for o in opts for p in matcher.option_phrases(o)] if s.get("use_grammar", True) else None
+        heard = self.recognizer.recognize(clip, phrases)
+        ranking = matcher.rank(opts, heard, clip, self.cfg, self.bank)
+        best = ranking[0]
+        log.info("识别: 自由=%r 约束=%r(%.2f)  用时 %.2fs", heard["free"], heard["grammar"],
+                 heard["grammar_conf"], time.time() - t0)
+        for m in ranking[:3]:
+            log.info("   %-12s 总分 %.2f  文字 %.2f  样本 %s", m.name, m.score, m.text_score,
+                     "-" if m.audio_score is None else f"{m.audio_score:.2f}")
+        second = ranking[1].score if len(ranking) > 1 else 0.0
+        if best.score < float(s.get("min_score", 0.55)) or best.score - second < float(s.get("min_margin", 0.05)):
+            log.info("没有足够可信的匹配，不执行")
+            if s.get("beep", True):
+                audio.beep_fail()
+            notify("没听清", f"听到：{heard['free'] or heard['grammar'] or '（无）'}", s.get("notify", True))
+            return
+        if s.get("beep", True):
+            audio.beep_ok()
+        notify(f"▶ {best.name}", f"匹配度 {best.score:.0%}", s.get("notify", True))
+        if self.dry_run:
+            log.info("[dry-run] 将执行 %d 个动作", len(best.option.get("actions", [])))
+            return
+        self.ptt.suppressed.set()
+        try:
+            time.sleep(0.15)  # 等用户完全松开按键
+            self.injector.release_all()
+            actions.run_actions(best.option.get("actions", []), self.injector)
+        finally:
+            time.sleep(0.3)
+            self.ptt.suppressed.clear()
+
+    def run(self):
+        self.ptt.start()
+        trig = self.cfg.settings.get("trigger_key", "ctrl")
+        log.info("ListenToOne 已启动：按住 %s 说出选项名称，松开后执行。Ctrl+C 退出。", trig)
+        notify("ListenToOne 已启动", f"按住 {trig} 说话", self.cfg.settings.get("notify", True))
+        worker = threading.Thread(target=self._worker, daemon=True)
+        worker.start()
+        try:
+            while True:
+                time.sleep(2)
+                self._reload_if_changed()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.recorder.close()
+            if self.injector:
+                self.injector.close()
+
+    def _worker(self):
+        while True:
+            clip = self.jobs.get()
+            try:
+                self.handle(clip)
+            except Exception:  # noqa: BLE001
+                log.exception("处理语音时出错")

@@ -1,0 +1,143 @@
+import numpy as np
+
+from listentoone import actions, audio, keys, matcher
+from listentoone.config import Config
+
+
+def make_cfg(tmp_path):
+    cfg = Config(tmp_path / "config.json").load()  # 写入示例配置
+    return cfg
+
+
+def test_keys_parse():
+    assert keys.parse_combo("Ctrl+Alt+T") == ["ctrl_l", "alt_l", "t"]
+    assert keys.parse_combo("super") == ["super_l"]
+    assert keys.parse_combo("ctrl++") == ["ctrl_l", "="]
+    assert keys.normalize("Return") == "enter"
+    assert keys.trigger_matches("ctrl", "ctrl_r")
+    assert not keys.trigger_matches("ctrl_l", "ctrl_r")
+    assert all(keys.is_known(k) for k in ["f5", "a", "9", "/", "page_down"])
+
+
+def test_evdev_roundtrip():
+    for name in keys.ALL_KEYS:
+        code = keys.to_evdev(name)
+        assert code is not None, name
+        assert keys.from_evdev(code) == name
+
+
+def test_pinyin_match(tmp_path):
+    cfg = make_cfg(tmp_path)
+    opts = cfg.enabled_options()
+    r = matcher.rank(opts, {"free": "打开浏览器"}, None, cfg)
+    assert r[0].name == "打开浏览器" and r[0].score > 0.95
+    # 同音错字 / 多余的字 / 别名
+    assert matcher.rank(opts, {"free": "打开流览器"}, None, cfg)[0].name == "打开浏览器"
+    assert matcher.rank(opts, {"free": "帮我打开终端吧"}, None, cfg)[0].name == "打开终端"
+    assert matcher.rank(opts, {"free": "命令行"}, None, cfg)[0].name == "打开终端"
+    # 平翘舌模糊
+    assert matcher.rank(opts, {"free": "打开宗端"}, None, cfg)[0].name == "打开终端"
+    # 无关内容得分低
+    assert matcher.rank(opts, {"free": "今天天气怎么样"}, None, cfg)[0].score < 0.5
+
+
+def test_manual_pinyin_override(tmp_path):
+    cfg = make_cfg(tmp_path)
+    o = {"id": "x", "name": "重庆", "pinyin": "chong qing", "aliases": [], "samples": []}
+    assert matcher.rank([o], {"free": "崇庆"}, None, cfg)[0].text_score > 0.95
+
+
+def _word(freqs, sr=16000, dur=0.6, seed=0):
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(sr * dur)) / sr
+    seg = len(t) // len(freqs)
+    out = np.concatenate([np.sin(2 * np.pi * f * t[:seg]) * 0.5 for f in freqs])
+    out = out + rng.normal(0, 0.02, out.size)
+    sil = np.zeros(int(sr * 0.2))
+    return (np.concatenate([sil, out, sil]) * 20000).astype(np.int16)
+
+
+def test_audio_samples(tmp_path):
+    cfg = make_cfg(tmp_path)
+    a = {"id": "a", "name": "甲", "samples": ["samples/a.wav"], "aliases": []}
+    b = {"id": "b", "name": "乙", "samples": ["samples/b.wav"], "aliases": []}
+    audio.save_wav(cfg.sample_path("samples/a.wav"), _word([300, 900, 500], seed=1))
+    audio.save_wav(cfg.sample_path("samples/b.wav"), _word([1500, 400, 2200], seed=2))
+    q = _word([300, 900, 500], dur=0.7, seed=3)  # 语速稍慢的“甲”
+    scores = matcher.audio_scores(q, [a, b], matcher.SampleBank(), cfg)
+    assert scores["a"] > scores["b"]
+    r = matcher.rank([a, b], {"free": ""}, q, cfg)
+    assert r[0].option["id"] == "a"
+
+
+def test_mfcc_shapes():
+    f = audio.mfcc(_word([440]))
+    assert f.ndim == 2 and f.shape[1] == 12
+    assert audio.dtw_distance(f, f) < 1e-6
+
+
+class FakeInjector:
+    def __init__(self):
+        self.log = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.log.append((name, a))
+
+
+def test_macro_playback_releases_keys():
+    inj = FakeInjector()
+    actions.play_macro([{"t": 0, "e": "key_down", "key": "ctrl_l"},
+                        {"t": 0.01, "e": "btn_down", "button": "left", "x": 5, "y": 6}], inj, 10)
+    names = [n for n, _ in inj.log]
+    assert names[-2:] in (["key_up", "button_up"], ["button_up", "key_up"])
+    assert ("move", (5, 6)) in inj.log
+
+
+def test_describe_all_types():
+    for t, (_, defaults) in actions.ACTION_TYPES.items():
+        assert actions.describe({"type": t, **defaults})
+
+
+def test_config_roundtrip(tmp_path):
+    cfg = make_cfg(tmp_path)
+    cfg.options[0]["name"] = "改名"
+    cfg.save()
+    cfg2 = Config(tmp_path / "config.json").load()
+    assert cfg2.options[0]["name"] == "改名"
+    assert len(cfg2.options) == 3 and all(o["id"] for o in cfg2.options)
+
+
+def test_daemon_handle_with_fake_engine(tmp_path):
+    import threading
+    from listentoone.daemon import Daemon
+
+    cfg = make_cfg(tmp_path)
+    cfg.settings.update(beep=False, notify=False)
+    d = Daemon.__new__(Daemon)
+    d.cfg, d.dry_run, d.bank = cfg, False, matcher.SampleBank()
+
+    class FakeRec:
+        def recognize(self, clip, phrases):
+            assert "打开浏览器" in phrases
+            return {"free": "打开流览器", "grammar": "打开浏览器", "grammar_conf": 0.9}
+
+    class FakePTT:
+        suppressed = threading.Event()
+
+    ran = []
+    d.recognizer, d.ptt, d.injector = FakeRec(), FakePTT(), FakeInjector()
+    import listentoone.actions as acts
+    orig = acts.open_target
+    acts.open_target = lambda t: ran.append(t)
+    try:
+        d.handle(np.zeros(16000, dtype=np.int16))
+    finally:
+        acts.open_target = orig
+    assert ran == ["https://www.bing.com"]
+    assert not FakePTT.suppressed.is_set()
+
+
+def test_grammar_phrase():
+    from listentoone.asr import _clean, grammar_phrase
+    assert grammar_phrase("打开 Chrome 浏览器") == "打 开 chrome 浏 览 器"
+    assert _clean("打 开 浏览 器 [unk]") == "打开浏览器"

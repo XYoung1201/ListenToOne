@@ -1,0 +1,136 @@
+{
+  "settings": {
+    "trigger_key": "ctrl",
+    "min_score": 0.55
+  },
+  "options": [
+    {
+      "id": "web01",
+      "name": "打开哔哩哔哩",
+      "pinyin": "",
+      "aliases": [
+        "B站",
+        "哔哩哔哩"
+      ],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "open_url",
+          "url": "https://www.bilibili.com"
+        }
+      ]
+    },
+    {
+      "id": "term01",
+      "name": "打开终端",
+      "pinyin": "",
+      "aliases": [
+        "命令行"
+      ],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "run",
+          "command": "lxterminal"
+        }
+      ]
+    },
+    {
+      "id": "music01",
+      "name": "播放音乐",
+      "pinyin": "",
+      "aliases": [
+        "放首歌"
+      ],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "run",
+          "command": "vlc --random ~/Music"
+        }
+      ]
+    },
+    {
+      "id": "close01",
+      "name": "关闭窗口",
+      "pinyin": "",
+      "aliases": [
+        "关掉"
+      ],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "hotkey",
+          "keys": "alt+f4"
+        }
+      ]
+    },
+    {
+      "id": "search01",
+      "name": "搜索树莓派",
+      "pinyin": "",
+      "aliases": [],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "open_url",
+          "url": "https://www.bing.com"
+        },
+        {
+          "type": "delay",
+          "seconds": 3
+        },
+        {
+          "type": "type_text",
+          "text": "树莓派 5"
+        },
+        {
+          "type": "hotkey",
+          "keys": "enter"
+        }
+      ]
+    },
+    {
+      "id": "vol01",
+      "name": "大点声",
+      "pinyin": "da dian sheng",
+      "aliases": [
+        "音量调大"
+      ],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "hotkey",
+          "keys": "volume_up"
+        },
+        {
+          "type": "hotkey",
+          "keys": "volume_up"
+        }
+      ]
+    },
+    {
+      "id": "click01",
+      "name": "点一下中间",
+      "pinyin": "",
+      "aliases": [],
+      "samples": [],
+      "enabled": true,
+      "actions": [
+        {
+          "type": "click",
+          "button": "left",
+          "count": 1,
+          "x": 960,
+          "y": 540
+        }
+      ]
+    }
+  ]
+}

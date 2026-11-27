@@ -1,0 +1,7 @@
+numpy>=1.21
+vosk>=0.3.45
+pypinyin>=0.49
+rapidfuzz>=3.0
+sounddevice>=0.4.6
+pynput>=1.7.6
+evdev>=1.6

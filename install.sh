@@ -19,7 +19,7 @@ say() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 say "安装系统依赖（需要 sudo）"
 sudo apt-get update
 PKGS=(python3-venv python3-pip python3-tk python3-numpy python3-evdev python3-dev
-      libportaudio2 unzip wget libnotify-bin wl-clipboard wtype xdotool xclip wlr-randr)
+      libportaudio2 pulseaudio-utils unzip wget libnotify-bin wl-clipboard wtype xdotool xclip wlr-randr)
 for p in "${PKGS[@]}"; do
   sudo apt-get install -y "$p" || echo "  (跳过不可用的软件包 $p)"
 done

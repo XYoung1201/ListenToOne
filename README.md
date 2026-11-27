@@ -69,12 +69,12 @@ listentoone run        # 启动语音服务（安装后会开机自启）
 |---|---|---|
 | `trigger_key` | `ctrl` | 按住说话的键：`ctrl`（左右都行）、`ctrl_r`、`alt_r`、`f12`… |
 | `min_hold` | `0.35` | 按住不足这么多秒视为普通按键，不触发 |
-| `min_score` | `0.55` | 最佳选项得分低于此值不执行 |
+| `min_score` | `0.65` | 最佳选项得分低于此值不执行 |
 | `min_margin` | `0.05` | 最佳选项需领先第二名多少才执行 |
 | `text_weight` / `audio_weight` | `0.6` / `0.4` | 文字匹配与录音样本的权重 |
 | `fuzzy_pinyin` | `true` | 平翘舌、前后鼻音、n/l、f/h 模糊 |
 | `use_grammar` | `true` | 用候选项约束识别 |
-| `input_device` | `null` | 麦克风，`listentoone devices` 可查看编号 |
+| `input_device` | `null` | 麦克风：`null` 为系统默认；PortAudio 编号；或 `pulse:源名称` 直接用 PipeWire 里的麦克风（蓝牙、网络、虚拟麦克风）。`listentoone devices` 可查看 |
 | `listen_backend` / `input_backend` | `auto` | 按键监听 / 模拟输入方式（见下） |
 | `model_path` | 小模型路径 | 换成大模型目录即可提升准确率 |
 
@@ -110,7 +110,7 @@ listentoone exec "打开浏览器"     # 直接执行某个选项的动作
 ## 常见问题
 
 - **按 Ctrl 没反应**：确认已重新登录使 `input` 组生效（`groups` 里应有 `input`）；查看日志 `~/.local/state/listentoone.log`；可在终端运行 `listentoone -v run` 观察。
-- **“无法打开麦克风”**：运行 `listentoone devices`，在设置里把 `input_device` 设为麦克风编号。
+- **“无法打开麦克风”**：运行 `listentoone devices`，在设置里把 `input_device` 设为麦克风编号，或列表里的 `pulse:名称`。树莓派 OS 默认没装 `pipewire-alsa`，这时 PortAudio 只能看到 HDMI 等硬件声卡，蓝牙/网络/虚拟麦克风只在 PipeWire 里可见；`input_device` 留空时程序会自动改用 PipeWire 的默认麦克风（通过 `parec`），提示音也走 PipeWire 的默认输出（比如蓝牙音箱）。
 - **Wayland 下鼠标坐标不准**：在设置里手动填写 `screen_width` / `screen_height`（多显示器时为整个桌面的尺寸）。在 Wayland 下录制宏时，鼠标移动记录为相对位移，回放可能有偏差；点击位置建议用“在屏幕上拾取坐标”添加 `click` 动作。
 - **中文输入不出来**：安装 `wtype`（Wayland）或 `xdotool`（X11），或者 `wl-clipboard` / `xclip`（走剪贴板粘贴）。安装脚本已尝试安装这些包。
 - **识别不准**：给选项起有区分度的名字（3~5 个字最佳），添加别名，录 2~3 个样本；或换用大模型 `./install.sh --big` 后在设置里修改 `model_path`。

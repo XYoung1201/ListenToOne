@@ -324,13 +324,7 @@ class SettingsDialog(tk.Toplevel):
         frm.pack(fill="both", expand=True)
         self.vars = {}
         s = app.cfg.settings
-        devices = [""]
-        try:
-            import sounddevice as sd
-            devices += [f"{i}: {d['name']}" for i, d in enumerate(sd.query_devices())
-                        if d["max_input_channels"] > 0]
-        except Exception:  # noqa: BLE001
-            pass
+        devices = [""] + audio.input_device_choices()
         for r, key in enumerate(DEFAULT_SETTINGS):
             ttk.Label(frm, text=self.LABELS.get(key, key)).grid(row=r, column=0, sticky="w", pady=2)
             val = s.get(key)
@@ -368,13 +362,7 @@ class SettingsDialog(tk.Toplevel):
                 elif isinstance(default, float):
                     s[key] = float(val)
                 elif key == "input_device":
-                    val = val.strip()
-                    if not val:
-                        s[key] = None
-                    elif val.split(":")[0].isdigit():
-                        s[key] = int(val.split(":")[0])
-                    else:
-                        s[key] = val
+                    s[key] = audio.parse_device(val)
                 else:
                     s[key] = val
         except ValueError as e:
@@ -849,7 +837,7 @@ class App:
                 ranking = matcher.rank(opts, heard, clip, self.cfg, self.bank)
                 lines = [f"自由识别：{heard['free'] or '（无）'}",
                          f"约束识别：{heard['grammar'] or '（无）'}  置信度 {heard['grammar_conf']:.2f}", ""]
-                th = float(self.cfg.settings.get("min_score", 0.55))
+                th = float(self.cfg.settings.get("min_score", 0.65))
                 margin = float(self.cfg.settings.get("min_margin", 0.05))
                 second = ranking[1].score if len(ranking) > 1 else 0.0
                 for i, m in enumerate(ranking[:8]):

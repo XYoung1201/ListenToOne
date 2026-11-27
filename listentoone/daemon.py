@@ -53,12 +53,22 @@ class Daemon:
         self.injector = None if dry_run else create_injector(s)
         self.bank = matcher.SampleBank()
         self.jobs: queue.Queue = queue.Queue()
+        self._live = None
         self.ptt = PushToTalk(create_source(s), s.get("trigger_key", "ctrl"),
                               float(s.get("min_hold", 0.35)),
-                              on_start=self.recorder.start, on_ready=self._on_ready,
+                              on_start=self._on_start, on_ready=self._on_ready,
                               on_stop=self._on_stop)
 
     # --- 回调
+    def _on_start(self):
+        # 边录边做自由识别，松开后几乎不用再等
+        try:
+            self._live = self.recognizer.live()
+        except Exception as e:  # noqa: BLE001
+            log.debug("实时识别不可用: %s", e)
+            self._live = None
+        self.recorder.start(self._live.feed if self._live else None)
+
     def _on_ready(self):
         log.info("🎤 正在听……")
         if self.cfg.settings.get("beep", True):
@@ -66,8 +76,11 @@ class Daemon:
 
     def _on_stop(self, valid: bool):
         clip = self.recorder.stop()
+        live, self._live = self._live, None
         if valid:
-            self.jobs.put(clip)
+            self.jobs.put((clip, live))
+        elif live:
+            live.cancel()
 
     # --- 主流程
     def _reload_if_changed(self):
@@ -80,16 +93,18 @@ class Daemon:
             except Exception as e:  # noqa: BLE001
                 log.error("重新加载配置失败: %s", e)
 
-    def handle(self, clip):
+    def handle(self, clip, live=None):
         self._reload_if_changed()
         s = self.cfg.settings
         opts = self.cfg.enabled_options()
         if not opts:
             log.warning("还没有任何候选项")
+            if live:
+                live.cancel()
             return
         t0 = time.time()
         phrases = [p for o in opts for p in matcher.option_phrases(o)] if s.get("use_grammar", True) else None
-        heard = self.recognizer.recognize(clip, phrases)
+        heard = self.recognizer.recognize(clip, phrases, live)
         ranking = matcher.rank(opts, heard, clip, self.cfg, self.bank)
         best = ranking[0]
         log.info("识别: 自由=%r 约束=%r(%.2f)  用时 %.2fs", heard["free"], heard["grammar"],
@@ -98,7 +113,7 @@ class Daemon:
             log.info("   %-12s 总分 %.2f  文字 %.2f  样本 %s", m.name, m.score, m.text_score,
                      "-" if m.audio_score is None else f"{m.audio_score:.2f}")
         second = ranking[1].score if len(ranking) > 1 else 0.0
-        if best.score < float(s.get("min_score", 0.55)) or best.score - second < float(s.get("min_margin", 0.05)):
+        if best.score < float(s.get("min_score", 0.65)) or best.score - second < float(s.get("min_margin", 0.05)):
             log.info("没有足够可信的匹配，不执行")
             if s.get("beep", True):
                 audio.beep_fail()
@@ -139,8 +154,8 @@ class Daemon:
 
     def _worker(self):
         while True:
-            clip = self.jobs.get()
+            clip, live = self.jobs.get()
             try:
-                self.handle(clip)
+                self.handle(clip, live)
             except Exception:  # noqa: BLE001
                 log.exception("处理语音时出错")

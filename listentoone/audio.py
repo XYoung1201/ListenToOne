@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import collections
 import logging
+import shutil
+import subprocess
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -13,60 +16,211 @@ log = logging.getLogger(__name__)
 TARGET_SR = 16000
 
 
+# ---------------------------------------------------------------- PipeWire / PulseAudio
+PULSE_PREFIX = "pulse:"
+_PULSE_OK: bool | None = None
+
+
+def pulse_available() -> bool:
+    """是否有可用的 PulseAudio / PipeWire-Pulse 服务（以及 parec/pacat 工具）。"""
+    global _PULSE_OK
+    if _PULSE_OK is None:
+        _PULSE_OK = False
+        if shutil.which("pactl") and shutil.which("parec") and shutil.which("pacat"):
+            try:
+                _PULSE_OK = subprocess.run(["pactl", "info"], capture_output=True,
+                                           timeout=3).returncode == 0
+            except Exception:  # noqa: BLE001
+                _PULSE_OK = False
+    return _PULSE_OK
+
+
+def pulse_sources() -> list[tuple[str, str]]:
+    """[(名称, 描述)]，不含扬声器的 monitor 源。"""
+    if not pulse_available():
+        return []
+    try:
+        out = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    res, name = [], None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Name:"):
+            name = line.split(":", 1)[1].strip()
+        elif line.startswith("Description:") and name:
+            if not name.endswith(".monitor"):
+                res.append((name, line.split(":", 1)[1].strip()))
+            name = None
+    return res
+
+
+def pulse_default_source() -> str | None:
+    if not pulse_available():
+        return None
+    try:
+        out = subprocess.run(["pactl", "get-default-source"], capture_output=True, text=True,
+                             timeout=3).stdout.strip()
+        return out or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def input_device_choices() -> list[str]:
+    """供设置界面使用的麦克风列表：PortAudio 编号 + PipeWire/Pulse 源。"""
+    out = []
+    try:
+        import sounddevice as sd
+        out += [f"{i}: {d['name']}" for i, d in enumerate(sd.query_devices())
+                if d["max_input_channels"] > 0]
+    except Exception:  # noqa: BLE001
+        pass
+    out += [f"{PULSE_PREFIX}{n}  ({desc})" for n, desc in pulse_sources()]
+    return out
+
+
+def parse_device(val):
+    """把设置里的 input_device 规范化：None / int / 'pulse:名称' / PortAudio 名称。"""
+    if val in ("", None):
+        return None
+    if isinstance(val, int):
+        return val
+    val = str(val).strip()
+    if val.startswith(PULSE_PREFIX):
+        rest = val[len(PULSE_PREFIX):].split()
+        return PULSE_PREFIX + (rest[0] if rest else "")
+    if val.split(":")[0].isdigit():
+        return int(val.split(":")[0])
+    return val
+
+
 # ---------------------------------------------------------------- 录音
 class Recorder:
     """持续打开麦克风流，start()/stop() 之间的音频被保留。
 
     带 0.3 秒“预录”缓冲，避免按下按键的同时开口导致第一个字被截掉。
     设备不支持 16 kHz 时，以设备默认采样率录制再重采样。
+
+    device:
+      None          系统默认（先试 PortAudio，失败则用 PipeWire/Pulse 默认源）
+      int / 名称    PortAudio 设备
+      "pulse:名称"  PipeWire / PulseAudio 源（只写 "pulse:" 表示默认源）。
+                    树莓派 OS 上蓝牙、网络、虚拟麦克风只在 PipeWire 里可见，
+                    没装 pipewire-alsa 时 PortAudio 看不到它们。
     """
 
+    BLOCK = 0.05
+
     def __init__(self, device=None, samplerate: int = TARGET_SR, preroll: float = 0.3):
-        import sounddevice as sd
-        self._sd = sd
-        self.device = device if device not in ("", None) else None
+        self.device = parse_device(device)
         self.target_sr = samplerate
         self._lock = threading.Lock()
         self._recording = False
         self._chunks: list[np.ndarray] = []
+        self._listener = None
+        self._pre = collections.deque(maxlen=max(1, int(preroll / self.BLOCK)))
         self.level = 0.0
         self.stream = None
+        self._proc: subprocess.Popen | None = None
         self.sr = samplerate
-        for sr in (samplerate, None):
+        self.backend = ""
+        if isinstance(self.device, str) and self.device.startswith(PULSE_PREFIX):
+            self._open_pulse(self.device[len(PULSE_PREFIX):] or None)
+        else:
+            err = self._open_portaudio()
+            if self.stream is None:
+                if self.device is None and pulse_available():
+                    log.info("PortAudio 没有可用的默认麦克风，改用 PipeWire/Pulse 默认源")
+                    self._open_pulse(None)
+                else:
+                    raise RuntimeError(f"无法打开麦克风（{err}），请检查 input_device 设置"
+                                       "（listentoone devices 查看设备）")
+        log.info("麦克风已打开: %s device=%s, %d Hz", self.backend, self.device, self.sr)
+
+    def _open_portaudio(self):
+        err = None
+        try:
+            import sounddevice as sd
+        except Exception as e:  # noqa: BLE001
+            return e
+        for sr in (self.target_sr, None):
             try:
                 if sr is None:
                     info = sd.query_devices(self.device, "input")
                     sr = int(info["default_samplerate"])
-                self.stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16",
-                                             device=self.device, blocksize=int(sr * 0.05),
-                                             callback=self._callback)
-                self.sr = sr
-                break
+                stream = sd.InputStream(samplerate=sr, channels=1, dtype="int16",
+                                        device=self.device, blocksize=int(sr * self.BLOCK),
+                                        callback=self._callback)
+                stream.start()
+                self.stream, self.sr, self.backend = stream, sr, "portaudio"
+                return None
             except Exception as e:  # noqa: BLE001
-                log.warning("以 %s Hz 打开麦克风失败: %s", sr, e)
-        if self.stream is None:
-            raise RuntimeError("无法打开麦克风，请检查 input_device 设置（listentoone devices 查看设备）")
-        self._pre = collections.deque(maxlen=max(1, int(preroll / 0.05)))
-        self.stream.start()
-        log.info("麦克风已打开: device=%s, %d Hz", self.device, self.sr)
+                err = e
+                log.debug("PortAudio 以 %s Hz 打开麦克风失败: %s", sr, e)
+        return err
+
+    def _open_pulse(self, source: str | None):
+        if not pulse_available():
+            raise RuntimeError("找不到 PipeWire/PulseAudio 服务或 parec 命令"
+                               "（sudo apt install pulseaudio-utils）")
+        cmd = ["parec", "--raw", "--format=s16le", f"--rate={self.target_sr}", "--channels=1",
+               "--latency-msec=50", "--client-name=ListenToOne", "--stream-name=ListenToOne mic"]
+        if source:
+            cmd.append(f"--device={source}")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(0.2)
+        if proc.poll() is not None:
+            msg = proc.stderr.read().decode("utf-8", "replace").strip()
+            raise RuntimeError(f"无法打开 PipeWire/Pulse 麦克风 {source or '(默认)'}: {msg}")
+        self._proc = proc
+        self.sr, self.backend = self.target_sr, "pulse"
+        if source is None:
+            self.device = PULSE_PREFIX + (pulse_default_source() or "")
+        threading.Thread(target=self._pulse_loop, args=(proc,), daemon=True).start()
+
+    def _pulse_loop(self, proc):
+        nbytes = int(self.sr * self.BLOCK) * 2
+        buf = b""
+        while True:
+            data = proc.stdout.read(nbytes - len(buf))
+            if not data:
+                break
+            buf += data
+            if len(buf) >= nbytes:
+                self._push(np.frombuffer(buf, dtype=np.int16).copy())
+                buf = b""
+        if self._proc is proc:
+            log.error("PipeWire/Pulse 录音进程意外退出: %s",
+                      proc.stderr.read().decode("utf-8", "replace").strip())
 
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
-        data = indata[:, 0].copy()
-        self.level = float(np.abs(data).mean()) / 32768.0
+        self._push(indata[:, 0].copy())
+
+    def _push(self, data: np.ndarray):
+        self.level = float(np.abs(data.astype(np.float32)).mean()) / 32768.0
         with self._lock:
             if self._recording:
                 self._chunks.append(data)
+                if self._listener:
+                    self._listener(resample(data, self.sr, self.target_sr))
             else:
                 self._pre.append(data)
 
-    def start(self) -> None:
+    def start(self, listener=None) -> None:
+        """listener(chunk) 会在录音期间收到每个音频块（target_sr，int16），含预录部分。"""
         with self._lock:
             self._chunks = list(self._pre)
             self._recording = True
+            self._listener = listener
+            if listener:
+                for c in self._chunks:
+                    listener(resample(c, self.sr, self.target_sr))
 
     def stop(self) -> np.ndarray:
         with self._lock:
             self._recording = False
+            self._listener = None
             chunks, self._chunks = self._chunks, []
         audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int16)
         return resample(audio, self.sr, self.target_sr)
@@ -74,6 +228,7 @@ class Recorder:
     def cancel(self) -> None:
         with self._lock:
             self._recording = False
+            self._listener = None
             self._chunks = []
 
     @property
@@ -85,6 +240,13 @@ class Recorder:
             self.stream.stop()
             self.stream.close()
             self.stream = None
+        if self._proc is not None:
+            proc, self._proc = self._proc, None
+            proc.terminate()
+            try:
+                proc.wait(2)
+            except Exception:  # noqa: BLE001
+                proc.kill()
 
 
 def resample(audio: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
@@ -126,6 +288,28 @@ def load_wav_16k(path: Path | str) -> np.ndarray:
 
 
 def play(audio: np.ndarray, sr: int = TARGET_SR, blocking: bool = False) -> None:
+    """播放 int16 单声道音频。有 PipeWire/Pulse 时走 pacat（跟随系统默认输出，
+    比如蓝牙音箱），否则用 PortAudio。"""
+    audio = np.asarray(audio, dtype=np.int16)
+    if pulse_available():
+        try:
+            p = subprocess.Popen(["pacat", "--playback", "--raw", "--format=s16le", f"--rate={sr}",
+                                  "--channels=1", "--client-name=ListenToOne"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+
+            def feed():
+                try:
+                    p.communicate(audio.tobytes(), timeout=60)
+                except Exception:  # noqa: BLE001
+                    p.kill()
+            if blocking:
+                feed()
+            else:
+                threading.Thread(target=feed, daemon=True).start()
+            return
+        except Exception as e:  # noqa: BLE001
+            log.debug("pacat 播放失败: %s", e)
     try:
         import sounddevice as sd
         sd.play(audio, sr, blocking=blocking)

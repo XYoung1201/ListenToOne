@@ -117,7 +117,7 @@ def test_daemon_handle_with_fake_engine(tmp_path):
     d.cfg, d.dry_run, d.bank = cfg, False, matcher.SampleBank()
 
     class FakeRec:
-        def recognize(self, clip, phrases):
+        def recognize(self, clip, phrases, live=None):
             assert "打开浏览器" in phrases
             return {"free": "打开流览器", "grammar": "打开浏览器", "grammar_conf": 0.9}
 
@@ -141,3 +141,21 @@ def test_grammar_phrase():
     from listentoone.asr import _clean, grammar_phrase
     assert grammar_phrase("打开 Chrome 浏览器") == "打 开 chrome 浏 览 器"
     assert _clean("打 开 浏览 器 [unk]") == "打开浏览器"
+
+
+def test_grammar_phrase_vocab():
+    from listentoone.asr import grammar_phrase
+    vocab = {"打开", "浏览器", "览", "终", "端", "chrome"}
+    assert grammar_phrase("打开浏览器", vocab.__contains__) == "打开 浏览器"
+    assert grammar_phrase("打开终端", vocab.__contains__) == "打开 终 端"
+    assert grammar_phrase("打开 Chrome 和浏览器", vocab.__contains__) == "打开 chrome 浏览器"
+
+
+def test_parse_device():
+    assert audio.parse_device("") is None
+    assert audio.parse_device(None) is None
+    assert audio.parse_device(3) == 3
+    assert audio.parse_device("2: USB Mic") == 2
+    assert audio.parse_device("pulse:weather_mic  (Weather Pi microphone)") == "pulse:weather_mic"
+    assert audio.parse_device("pulse:") == "pulse:"
+    assert audio.parse_device("USB Audio") == "USB Audio"

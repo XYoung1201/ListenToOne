@@ -27,8 +27,19 @@ def cmd_gui(args, cfg):  # noqa: ARG001
 
 
 def cmd_devices(args, cfg):  # noqa: ARG001
-    import sounddevice as sd
-    print(sd.query_devices())
+    from . import audio
+    try:
+        import sounddevice as sd
+        print("PortAudio 设备：")
+        print(sd.query_devices())
+    except Exception as e:  # noqa: BLE001
+        print(f"PortAudio 不可用: {e}")
+    srcs = audio.pulse_sources()
+    if srcs:
+        default = audio.pulse_default_source()
+        print("\nPipeWire / PulseAudio 麦克风（input_device 填 pulse:名称）：")
+        for name, desc in srcs:
+            print(f"  {'*' if name == default else ' '} pulse:{name}  ({desc})")
     from .injector import detect_screen_size, session_type
     print(f"\n会话类型: {session_type()}  屏幕: {detect_screen_size()}")
 

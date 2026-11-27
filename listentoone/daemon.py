@@ -134,8 +134,35 @@ class Daemon:
             time.sleep(0.3)
             self.ptt.suppressed.clear()
 
+    def _exec_option(self, option: dict):
+        """网页编辑器里点“立即执行”。"""
+        if self.dry_run:
+            log.info("[dry-run] 网页请求执行「%s」", option.get("name"))
+            return
+        self.ptt.suppressed.set()
+        try:
+            self.injector.release_all()
+            actions.run_actions(option.get("actions", []), self.injector)
+        finally:
+            time.sleep(0.3)
+            self.ptt.suppressed.clear()
+
+    def _start_web(self):
+        if not self.cfg.settings.get("web_enabled", True):
+            return None
+        try:
+            from .webui import WebServer
+            web = WebServer(self.cfg.path, self.cfg.settings, exec_option=self._exec_option,
+                            recorder=self.recorder)
+            web.start()
+            return web
+        except Exception as e:  # noqa: BLE001
+            log.error("网页编辑器启动失败: %s", e)
+            return None
+
     def run(self):
         self.ptt.start()
+        self.web = self._start_web()
         trig = self.cfg.settings.get("trigger_key", "ctrl")
         log.info("ListenToOne 已启动：按住 %s 说出选项名称，松开后执行。Ctrl+C 退出。", trig)
         notify("ListenToOne 已启动", f"按住 {trig} 说话", self.cfg.settings.get("notify", True))

@@ -50,6 +50,13 @@ DEFAULT_SETTINGS = {
     # 识别开始/结束时的提示音和桌面通知
     "beep": True,
     "notify": True,
+    # 局域网网页编辑器（语音服务运行时开启）：http(s)://树莓派IP:端口/
+    "web_enabled": True,
+    "web_port": 8765,
+    # 用 https（自签名证书）。浏览器只在 https 下允许网页录音
+    "web_https": False,
+    # 网页密码（用户名任意），留空则首次启动时自动生成
+    "web_password": "",
 }
 
 EXAMPLE_OPTIONS = [

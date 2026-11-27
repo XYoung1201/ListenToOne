@@ -26,6 +26,19 @@ def cmd_gui(args, cfg):  # noqa: ARG001
     main(cfg)
 
 
+def cmd_web(args, cfg):
+    """不启动语音服务，只开网页编辑器。"""
+    from .webui import WebServer
+    if args.port:
+        cfg.settings["web_port"] = args.port
+    WebServer(cfg.path, cfg.settings).start()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+
+
 def cmd_devices(args, cfg):  # noqa: ARG001
     from . import audio
     try:
@@ -101,6 +114,8 @@ def main(argv=None):
     r = sub.add_parser("run", help="启动后台语音监听（默认）")
     r.add_argument("--dry-run", action="store_true", help="只识别匹配，不执行动作")
     sub.add_parser("gui", help="打开图形化配置编辑器")
+    w = sub.add_parser("web", help="只启动局域网网页编辑器（语音服务运行时已自带）")
+    w.add_argument("--port", type=int, default=0)
     sub.add_parser("devices", help="列出音频设备与屏幕信息")
     m = sub.add_parser("match", help="用文字测试匹配效果")
     m.add_argument("text")
@@ -114,7 +129,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
     cfg = Config(args.config).load()
-    handler = {"run": cmd_run, "gui": cmd_gui, "devices": cmd_devices, "match": cmd_match,
+    handler = {"run": cmd_run, "gui": cmd_gui, "devices": cmd_devices, "web": cmd_web, "match": cmd_match,
                "test": cmd_test, "record-macro": cmd_record_macro, "exec": cmd_exec}.get(args.cmd or "run")
     if args.cmd is None:
         args.dry_run = False

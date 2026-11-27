@@ -5,3 +5,4 @@ rapidfuzz>=3.0
 sounddevice>=0.4.6
 pynput>=1.7.6
 evdev>=1.6
+sherpa-onnx>=1.10

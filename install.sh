@@ -2,6 +2,7 @@
 # ListenToOne 一键安装脚本（树莓派 OS Bookworm / Debian 12，64 位）
 #   ./install.sh            标准安装（小模型约 42MB）
 #   ./install.sh --big      额外下载大模型 vosk-model-cn-0.22（约 1.3GB，更准但更慢、占内存约 3GB）
+#   ./install.sh --no-dictation   不下载听写（Ctrl+Alt）用的 SenseVoice 模型（约 160MB）
 #   VOSK_MIRROR=https://你的镜像/vosk/models ./install.sh   使用镜像下载模型
 set -euo pipefail
 
@@ -11,8 +12,16 @@ MODELS="$DATA/models"
 MIRROR="${VOSK_MIRROR:-https://alphacephei.com/vosk/models}"
 SMALL="vosk-model-small-cn-0.22"
 BIG="vosk-model-cn-0.22"
+DICT="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+DICT_URL="${SHERPA_MIRROR:-https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models}"
 WANT_BIG=0
-[[ "${1:-}" == "--big" ]] && WANT_BIG=1
+WANT_DICT=1
+for a in "$@"; do
+  case "$a" in
+    --big) WANT_BIG=1 ;;
+    --no-dictation) WANT_DICT=0 ;;
+  esac
+done
 
 say() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 
@@ -42,6 +51,13 @@ download_model() {
 }
 download_model "$SMALL"
 [[ $WANT_BIG == 1 ]] && download_model "$BIG"
+
+if [[ $WANT_DICT == 1 && ! -d "$MODELS/$DICT" ]]; then
+  say "下载听写模型 $DICT（约 160MB）"
+  wget -c -O "$MODELS/$DICT.tar.bz2" "$DICT_URL/$DICT.tar.bz2"
+  tar xjf "$MODELS/$DICT.tar.bz2" -C "$MODELS"
+  rm -f "$MODELS/$DICT.tar.bz2"
+fi
 
 say "配置 /dev/uinput 与输入设备权限（用于 Wayland 下模拟键鼠、监听 Ctrl）"
 echo uinput | sudo tee /etc/modules-load.d/listentoone.conf >/dev/null
@@ -84,6 +100,7 @@ say "安装完成！"
 cat <<TXT
   1. 请【注销并重新登录】（或重启）使 input 组权限生效。
   2. 打开菜单 “附件 → ListenToOne 语音指令配置”，或运行：listentoone gui
-  3. 设置好选项后，按住 Ctrl 说出选项名称，松开即执行。
+  3. 设置好选项后，按住 Ctrl 说出选项名称，松开即执行；按住 Ctrl+Alt 说话则把文字输入到当前窗口。
+  4. 局域网网页编辑器：http://本机IP:8765/（密码见日志或设置 web_password）
   日志：~/.local/state/listentoone.log
 TXT

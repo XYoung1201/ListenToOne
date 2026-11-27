@@ -54,10 +54,19 @@ class Daemon:
         self.bank = matcher.SampleBank()
         self.jobs: queue.Queue = queue.Queue()
         self._live = None
+        self.dictation = None
+        if s.get("dictation_enabled", True):
+            try:
+                from .dictation import Dictation
+                self.dictation = Dictation(s.get("dictation_model", ""), s.get("dictation_threads", 4),
+                                           s.get("dictation_language", "auto"))
+            except Exception as e:  # noqa: BLE001
+                log.error("听写不可用: %s", e)
         self.ptt = PushToTalk(create_source(s), s.get("trigger_key", "ctrl"),
                               float(s.get("min_hold", 0.35)),
                               on_start=self._on_start, on_ready=self._on_ready,
-                              on_stop=self._on_stop)
+                              on_stop=self._on_stop,
+                              dictation_key=s.get("dictation_key", "alt") if self.dictation else None)
 
     # --- 回调
     def _on_start(self):
@@ -69,16 +78,19 @@ class Daemon:
             self._live = None
         self.recorder.start(self._live.feed if self._live else None)
 
-    def _on_ready(self):
-        log.info("🎤 正在听……")
+    def _on_ready(self, mode: str = "command"):
+        log.info("✍ 正在听写……" if mode == "dictation" else "🎤 正在听……")
         if self.cfg.settings.get("beep", True):
-            audio.beep_start()
+            audio.beep_dictate() if mode == "dictation" else audio.beep_start()
 
-    def _on_stop(self, valid: bool):
+    def _on_stop(self, valid: bool, mode: str = "command"):
         clip = self.recorder.stop()
         live, self._live = self._live, None
+        if mode == "dictation" and live:
+            live.cancel()
+            live = None
         if valid:
-            self.jobs.put((clip, live))
+            self.jobs.put((clip, live, mode))
         elif live:
             live.cancel()
 
@@ -89,6 +101,8 @@ class Daemon:
                 self.cfg.load()
                 self.ptt.trigger = self.cfg.settings.get("trigger_key", "ctrl")
                 self.ptt.min_hold = float(self.cfg.settings.get("min_hold", 0.35))
+                if self.dictation:
+                    self.ptt.dictation_key = self.cfg.settings.get("dictation_key", "alt")
                 log.info("配置已重新加载（%d 个选项）", len(self.cfg.options))
             except Exception as e:  # noqa: BLE001
                 log.error("重新加载配置失败: %s", e)
@@ -132,6 +146,32 @@ class Daemon:
             actions.run_actions(best.option.get("actions", []), self.injector)
         finally:
             time.sleep(0.3)
+            self.ptt.suppressed.clear()
+
+    def handle_dictation(self, clip):
+        s = self.cfg.settings
+        t0 = time.time()
+        try:
+            text = self.dictation.transcribe(clip)
+        except Exception as e:  # noqa: BLE001
+            log.error("听写失败: %s", e)
+            text = ""
+        log.info("听写: %r  （%.1f 秒语音，用时 %.2fs）", text, clip.size / 16000, time.time() - t0)
+        if not text:
+            if s.get("beep", True):
+                audio.beep_fail()
+            notify("没听清", "", s.get("notify", True))
+            return
+        if self.dry_run:
+            log.info("[dry-run] 将输入: %s", text)
+            return
+        self.ptt.wait_keys_released()  # Alt 还按着时输入会变成 Alt+字母
+        self.ptt.suppressed.set()
+        try:
+            self.injector.release_all()
+            self.injector.type_text(text)
+        finally:
+            time.sleep(0.2)
             self.ptt.suppressed.clear()
 
     def _exec_option(self, option: dict):
@@ -181,8 +221,11 @@ class Daemon:
 
     def _worker(self):
         while True:
-            clip, live = self.jobs.get()
+            clip, live, mode = self.jobs.get()
             try:
-                self.handle(clip, live)
+                if mode == "dictation" and self.dictation:
+                    self.handle_dictation(clip)
+                else:
+                    self.handle(clip, live)
             except Exception:  # noqa: BLE001
                 log.exception("处理语音时出错")

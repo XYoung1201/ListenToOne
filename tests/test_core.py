@@ -159,3 +159,33 @@ def test_parse_device():
     assert audio.parse_device("pulse:weather_mic  (Weather Pi microphone)") == "pulse:weather_mic"
     assert audio.parse_device("pulse:") == "pulse:"
     assert audio.parse_device("USB Audio") == "USB Audio"
+
+
+def _ptt_run(seq, min_hold=0.05):
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    events = []
+    ptt = PushToTalk(None, "ctrl", min_hold, on_start=lambda: None, on_ready=lambda m: None,
+                     on_stop=lambda valid, mode: events.append((valid, mode)), dictation_key="alt")
+    for item in seq:
+        if isinstance(item, float):
+            _t.sleep(item)
+        else:
+            kind, key = item
+            ptt._on_event({"e": kind, "key": key})
+    _t.sleep(0.1)
+    return events
+
+
+def test_ptt_modes():
+    d, u = "key_down", "key_up"
+    assert _ptt_run([(d, "ctrl_l"), 0.1, (u, "ctrl_l")]) == [(True, "command")]
+    # Ctrl 后按 Alt / Alt 后按 Ctrl 都进入听写，松开顺序不限
+    assert _ptt_run([(d, "ctrl_l"), (d, "alt_l"), 0.1, (u, "alt_l"), (u, "ctrl_l")]) == [(True, "dictation")]
+    assert _ptt_run([(d, "alt_r"), (d, "ctrl_r"), 0.1, (u, "ctrl_r"), (u, "alt_r")]) == [(True, "dictation")]
+    # Ctrl+Alt+T 这类快捷键作废；Ctrl+C 作废；按太短作废
+    assert _ptt_run([(d, "ctrl_l"), (d, "alt_l"), (d, "t"), 0.1, (u, "t"), (u, "ctrl_l")])[0][0] is False
+    assert _ptt_run([(d, "ctrl_l"), (d, "c"), 0.1, (u, "ctrl_l")])[0][0] is False
+    assert _ptt_run([(d, "ctrl_l"), (u, "ctrl_l")], min_hold=0.3)[0][0] is False
+    # Shift+Ctrl 不算
+    assert _ptt_run([(d, "shift_l"), (d, "ctrl_l"), 0.1, (u, "ctrl_l")])[0][0] is False

@@ -50,6 +50,14 @@ DEFAULT_SETTINGS = {
     # 识别开始/结束时的提示音和桌面通知
     "beep": True,
     "notify": True,
+    # 听写：按住 trigger_key + dictation_key（默认 Ctrl+Alt）说话，识别出的文字输入到当前窗口
+    "dictation_enabled": True,
+    "dictation_key": "alt",
+    # 高精度识别模型（sherpa-onnx SenseVoice），install.sh 会下载
+    "dictation_model": str(MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"),
+    "dictation_threads": 4,
+    # 识别语言：auto / zh / en / ja / ko / yue
+    "dictation_language": "auto",
     # 局域网网页编辑器（语音服务运行时开启）：http(s)://树莓派IP:端口/
     "web_enabled": True,
     "web_port": 8765,

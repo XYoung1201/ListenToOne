@@ -184,20 +184,27 @@ def create_source(settings: dict, with_motion: bool = False) -> InputSource:
 class PushToTalk:
     """按住触发键开始录音，松开结束。
 
-    期间如果按了其他键或鼠标（如 Ctrl+C、Ctrl+单击），本次作废，不影响正常快捷键。
-    按住时间短于 min_hold 也作废。
+    - 单独按住触发键（默认 Ctrl）：指令模式，mode="command"；
+    - 同时按住第二个键（默认 Alt，先按后按都行）：听写模式，mode="dictation"；
+    - 期间如果按了其他键或鼠标（如 Ctrl+C、Ctrl+Alt+T、Ctrl+单击），本次作废，不影响正常快捷键；
+    - 按住时间短于 min_hold 也作废。
+
+    on_ready(mode) 在按住满 min_hold 时调用（用于提示音），on_stop(valid, mode) 在松开时调用。
     """
 
     def __init__(self, source: InputSource, trigger: str, min_hold: float,
-                 on_start: Callable[[], None], on_ready: Callable[[], None],
-                 on_stop: Callable[[bool], None]):
+                 on_start: Callable[[], None], on_ready: Callable[..., None],
+                 on_stop: Callable[..., None], dictation_key: str | None = "alt"):
         self.source = source
         self.trigger = trigger
         self.min_hold = min_hold
+        self.dictation_key = dictation_key
         self.on_start, self.on_ready, self.on_stop = on_start, on_ready, on_stop
         self.suppressed = threading.Event()  # 执行动作期间忽略输入
+        self.held: set[str] = set()          # 当前物理按住的键
         self._active = False
         self._clean = True
+        self._dictation = False
         self._t0 = 0.0
         self._timer: threading.Timer | None = None
         self._lock = threading.Lock()
@@ -205,14 +212,37 @@ class PushToTalk:
     def start(self):
         self.source.start(self._on_event)
 
+    def _is_dict_key(self, name: str) -> bool:
+        return bool(self.dictation_key) and keys.trigger_matches(self.dictation_key, name)
+
+    @property
+    def mode(self) -> str:
+        return "dictation" if self._dictation else "command"
+
+    def wait_keys_released(self, timeout: float = 3.0) -> None:
+        """等用户松开所有修饰键（听写结果要在 Alt 松开后再输入，否则会变成 Alt+字母）。"""
+        end = time.time() + timeout
+        while time.time() < end and any(k in keys.MODIFIER_NAMES for k in self.held):
+            time.sleep(0.03)
+
     def _on_event(self, ev: dict):
+        kind = ev["e"]
+        if kind == "key_down":
+            self.held.add(ev["key"])
+        elif kind == "key_up":
+            self.held.discard(ev["key"])
         if self.suppressed.is_set():
             return
-        kind = ev["e"]
         with self._lock:
             if kind == "key_down" and keys.trigger_matches(self.trigger, ev["key"]):
                 if not self._active:
                     self._active, self._clean, self._t0 = True, True, time.time()
+                    self._dictation = any(self._is_dict_key(k) for k in self.held)
+                    # 先按着别的键再按 Ctrl（比如 Shift+Ctrl），不算说话
+                    others = [k for k in self.held
+                              if not keys.trigger_matches(self.trigger, k) and not self._is_dict_key(k)]
+                    if others:
+                        self._clean = False
                     self.on_start()
                     self._timer = threading.Timer(self.min_hold, self._ready)
                     self._timer.daemon = True
@@ -224,16 +254,24 @@ class PushToTalk:
                     if self._timer:
                         self._timer.cancel()
                     valid = self._clean and (time.time() - self._t0) >= self.min_hold
-                    threading.Thread(target=self.on_stop, args=(valid,), daemon=True).start()
+                    threading.Thread(target=self._stop, args=(valid, self.mode), daemon=True).start()
                 return
+            if self._active and kind in ("key_down", "key_up") and self._is_dict_key(ev["key"]):
+                if kind == "key_down":
+                    self._dictation = True
+                return  # 听写键的按下/松开都不影响本次录音
             if self._active and kind in ("key_down", "btn_down", "scroll"):
                 self._clean = False
+
+    def _stop(self, valid: bool, mode: str):
+        self.on_stop(valid, mode)
 
     def _ready(self):
         with self._lock:
             ok = self._active and self._clean
+            mode = self.mode
         if ok:
-            self.on_ready()
+            self.on_ready(mode)
 
 
 # ------------------------------------------------------------------ 宏录制

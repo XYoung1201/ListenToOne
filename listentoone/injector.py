@@ -124,7 +124,10 @@ class BaseInjector:
     def _type_unicode_external(self, text: str) -> bool:
         st = session_type()
         cmd = None
-        if st == "wayland" and shutil.which("wtype"):
+        if st == "wayland" and _xwayland_window_focused():
+            # wtype 自定义键表对 Xwayland 窗口无效（会打出乱码），X11 窗口用 xdotool
+            cmd = ["xdotool", "type", "--delay", "10", text]
+        elif st == "wayland" and shutil.which("wtype"):
             cmd = ["wtype", text]
         elif st == "x11" and shutil.which("xdotool"):
             cmd = ["xdotool", "type", "--delay", "10", text]
@@ -142,6 +145,18 @@ class BaseInjector:
                 self.key_up(n)
             except Exception:  # noqa: BLE001
                 pass
+
+
+def _xwayland_window_focused() -> bool:
+    """Wayland 下当前焦点是否是 Xwayland（X11）窗口。原生 Wayland 窗口获得焦点时
+    Xwayland 里没有焦点窗口，xdotool getwindowfocus 会失败。"""
+    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+        return False
+    try:
+        return subprocess.run(["xdotool", "getwindowfocus"], capture_output=True,
+                              timeout=2).returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def paste_via_clipboard(text: str) -> bool:

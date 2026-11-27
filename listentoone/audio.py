@@ -327,6 +327,10 @@ def beep_start():
     play(tone(880), 22050)
 
 
+def beep_dictate():
+    play(np.concatenate([tone(1175, 0.06), np.zeros(600, np.int16), tone(1175, 0.06)]), 22050)
+
+
 def beep_ok():
     play(np.concatenate([tone(660), tone(990)]), 22050)
 

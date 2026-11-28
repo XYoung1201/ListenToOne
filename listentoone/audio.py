@@ -287,11 +287,30 @@ def load_wav_16k(path: Path | str) -> np.ndarray:
     return resample(a, sr, TARGET_SR)
 
 
+def _default_sink_suspended() -> bool:
+    try:
+        sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True,
+                              timeout=2).stdout.strip()
+        out = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True,
+                             timeout=2).stdout
+    except Exception:  # noqa: BLE001
+        return False
+    for line in out.splitlines():
+        parts = line.split("	")
+        if len(parts) >= 5 and parts[1] == sink:
+            return parts[-1].strip() == "SUSPENDED"
+    return False
+
+
 def play(audio: np.ndarray, sr: int = TARGET_SR, blocking: bool = False) -> None:
     """播放 int16 单声道音频。有 PipeWire/Pulse 时走 pacat（跟随系统默认输出，
     比如蓝牙音箱），否则用 PortAudio。"""
     audio = np.asarray(audio, dtype=np.int16)
     if pulse_available():
+        if _default_sink_suspended():
+            # 蓝牙音箱等输出设备休眠后需要几百毫秒才能唤醒，开头的声音会被吞掉，
+            # 短促的提示音就完全听不到了。休眠时在前面垫一段静音。
+            audio = np.concatenate([np.zeros(int(sr * 0.4), np.int16), audio])
         try:
             p = subprocess.Popen(["pacat", "--playback", "--raw", "--format=s16le", f"--rate={sr}",
                                   "--channels=1", "--client-name=ListenToOne"],
@@ -329,6 +348,16 @@ def beep_start():
 
 def beep_dictate():
     play(np.concatenate([tone(1175, 0.06), np.zeros(600, np.int16), tone(1175, 0.06)]), 22050)
+
+
+def beep_stop():
+    """松开触发键（指令模式）：短促的低音“嘀”。"""
+    play(tone(587, 0.06), 22050)
+
+
+def beep_dictate_stop():
+    """松开触发键（听写模式）：两声低音“嘀嘀”。"""
+    play(np.concatenate([tone(784, 0.06), np.zeros(600, np.int16), tone(784, 0.06)]), 22050)
 
 
 def beep_ok():

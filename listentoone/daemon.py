@@ -90,6 +90,8 @@ class Daemon:
             live.cancel()
             live = None
         if valid:
+            if self.cfg.settings.get("beep", True):
+                audio.beep_dictate_stop() if mode == "dictation" else audio.beep_stop()
             self.jobs.put((clip, live, mode))
         elif live:
             live.cancel()

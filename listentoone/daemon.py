@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import actions, audio, cec, matcher
+from . import actions, audio, broadlink, cec, matcher
 from .asr import Recognizer
 from .config import Config
 from .injector import create_injector
@@ -46,6 +46,7 @@ class Daemon:
     def __init__(self, config: Config, dry_run: bool = False):
         self._lock = _single_instance()
         self.cfg = config
+        broadlink.configure(config.path.parent / "ir.json")
         self.dry_run = dry_run
         s = self.cfg.settings
         self.recognizer = Recognizer(s["model_path"], 16000)

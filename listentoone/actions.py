@@ -15,6 +15,7 @@
   delay       {"seconds": 0.5}                        等待
   macro       {"events": [...], "speed": 1.0}         回放录制的键鼠宏
   projector   {"power": "on"}                         投影仪电源（HDMI-CEC）：on / off / toggle / status
+  ir          {"device": "ciwo", "code": "pc_power", "repeat": 1}   博联 RM 发射红外码（码名或 hex）
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ import subprocess
 import time
 import webbrowser
 
-from . import cec, keys
+from . import broadlink, cec, keys
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ ACTION_TYPES = {
     "delay": ("等待", {"seconds": 0.5}),
     "macro": ("键鼠宏", {"events": [], "speed": 1.0}),
     "projector": ("投影仪电源", {"power": "on"}),
+    "ir": ("红外遥控（博联）", {"device": "ciwo", "code": "pc_power", "repeat": 1}),
 }
 
 # 内置预设：网页编辑器/图形界面里一键添加
@@ -51,6 +53,8 @@ PRESETS = [
     {"name": "打开投影仪", "aliases": ["开投影仪", "打开投影"], "actions": [{"type": "projector", "power": "on"}]},
     {"name": "关闭投影仪", "aliases": ["关投影仪", "关闭投影"], "actions": [{"type": "projector", "power": "off"}]},
     {"name": "投影仪状态", "aliases": ["投影仪开着吗"], "actions": [{"type": "projector", "power": "status"}]},
+    {"name": "打开工作站", "aliases": ["开工作站", "打开电脑", "开电脑"],
+     "actions": [{"type": "ir", "device": "ciwo", "code": "pc_power", "repeat": 1}]},
 ]
 
 
@@ -83,6 +87,11 @@ def describe(a: dict) -> str:
     if t == "projector":
         m = a.get("power", "on")
         return f"{label}: {cec.POWER_MODES.get(m, m)}"
+    if t == "ir":
+        code = str(a.get("code", ""))
+        name = broadlink.DEFAULT_CODES.get(code, {}).get("label") or (code if len(code) <= 24 else code[:16] + "…")
+        rep = int(a.get("repeat", 1) or 1)
+        return f"{label}: {a.get('device', '')} → {name}{f' ×{rep}' if rep > 1 else ''}"
     if t == "macro":
         ev = a.get("events", [])
         dur = ev[-1].get("t", 0) if ev else 0
@@ -196,6 +205,8 @@ def run_action(a: dict, injector):
         play_macro(a.get("events", []), injector, a.get("speed", 1.0))
     elif t == "projector":
         cec.run(a.get("power", "on"), notify=_notify)
+    elif t == "ir":
+        broadlink.send(a.get("device") or None, a.get("code", ""), a.get("repeat", 1))
     else:
         raise ValueError(f"未知动作类型: {t}")
 

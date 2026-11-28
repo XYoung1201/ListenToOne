@@ -101,3 +101,23 @@ def test_samples_upload_play_delete(web):
     code, r = call(base, "POST", "/api/sample/delete", {"id": oid, "path": rel})
     assert code == 200 and r["samples"] == []
     assert not cfg.sample_path(rel).exists()
+
+
+def test_ir_endpoints(web):
+    from listentoone import broadlink
+    from test_broadlink import FakeRM, write_store
+    _, base, cfg = web
+    code, c = call(base, "GET", "/api/config")
+    assert code == 200
+    assert "pc_power" in c["action_types"]["ir"]["choices"]["code"]
+    assert any(p["name"] == "打开工作站" for p in c["presets"])
+    dev = FakeRM(learned=bytes.fromhex("2600020001020000"))
+    write_store(cfg.path.parent / "ir.json", dev.port)
+    broadlink._clients.clear()
+    code, r = call(base, "POST", "/api/ir/send", {"device": "ciwo", "code": "pc_power"})
+    assert code == 200 and len(dev.sent) == 1
+    code, r = call(base, "POST", "/api/ir/learn", {"device": "ciwo", "name": "x1", "label": "测试键"})
+    assert code == 200 and r["name"] == "x1"
+    code, r = call(base, "GET", "/api/ir")
+    assert r["codes"]["x1"]["label"] == "测试键"
+    broadlink._clients.clear()

@@ -8,7 +8,7 @@
   2. 用全部选项构造 **约束语法** 再识别一次，大幅提升命中率；
   3. 你为选项录的 **录音样本** 用 MFCC + DTW 与本次语音比对，口音重、生僻词、方言也能认。
 - ⌨️ **按住说话不影响快捷键**：Ctrl+C、Ctrl+单击 等组合会被自动识别并忽略，只有“单独按住 Ctrl”才触发。
-- 🖱️ **丰富的动作**：打开网页、打开文件、运行命令、组合键、输入文字（含中文）、鼠标移动/点击/滚轮、等待、**投影仪开关机（HDMI-CEC）**，以及 **录制的键鼠宏**。
+- 🖱️ **丰富的动作**：打开网页、打开文件、运行命令、组合键、输入文字（含中文）、鼠标移动/点击/滚轮、等待、**投影仪开关机（HDMI-CEC）**、**博联红外遥控（发射/学习）**，以及 **录制的键鼠宏**。
 - 🖥️ **X11 与 Wayland 都支持**：树莓派 OS Bookworm 默认的 Wayland（wayfire / labwc）下通过 evdev + uinput 工作；X11 下用 pynput。
 - 🪟 **图形化配置**：tkinter 编辑器，可录样本、录宏、在屏幕上拾取坐标、按键捕获、按住按钮测试识别。
 
@@ -82,12 +82,28 @@ listentoone run        # 启动语音服务（安装后会开机自启）
 | `delay` | 等待秒数 | `{"type":"delay","seconds":1.5}` |
 | `macro` | 回放录制的键鼠宏 | `{"type":"macro","speed":1.0,"events":[...]}` |
 | `projector` | 投影仪/电视电源（HDMI-CEC）：`on` 开机、`off` 待机、`toggle` 切换、`status` 查询并通知 | `{"type":"projector","power":"on"}` |
+| `ir` | 通过博联 RM 红外遥控发射红外码（码名或博联 hex），`repeat` 为重复次数 | `{"type":"ir","device":"ciwo","code":"pc_power"}` |
 
 #### 投影仪（HDMI-CEC）
 
-树莓派通过 HDMI 线用 CEC 控制投影仪开关机，不需要红外或网络。设置里 `cec_device` 是 HDMI 口（HDMI0=0，HDMI1=1，默认 1），`cec_address` 是投影仪的 CEC 逻辑地址（一般为 0）。CEC 注册（`cec-ctl -d1 --playback`）重启后会失效，语音服务启动时会自动执行（`cec_init`），命令失败时也会自动重新注册再试一次。网页编辑器里点 **+ 投影仪** 可一键添加“打开投影仪 / 关闭投影仪 / 投影仪状态”三个选项，含投影仪动作的选项下方有 **查询投影仪状态** 按钮。需要 `v4l-utils` 且用户在 `video` 组（install.sh 已处理）。
+树莓派通过 HDMI 线用 CEC 控制投影仪开关机，不需要红外或网络。设置里 `cec_device` 是 HDMI 口（HDMI0=0，HDMI1=1，默认 1），`cec_address` 是投影仪的 CEC 逻辑地址（一般为 0）。CEC 注册（`cec-ctl -d1 --playback`）重启后会失效，语音服务启动时会自动执行（`cec_init`），命令失败时也会自动重新注册再试一次。网页编辑器里点 **+ 预设** 可一键添加“打开投影仪 / 关闭投影仪 / 投影仪状态”三个选项，含投影仪动作的选项下方有 **查询投影仪状态** 按钮。需要 `v4l-utils` 且用户在 `video` 组（install.sh 已处理）。
 
 按键名：`ctrl` `shift` `alt` `super`（Win 键）`enter` `esc` `tab` `space` `backspace` `delete` `home` `end` `page_up` `page_down` `up` `down` `left` `right` `f1`~`f12` `volume_up` `volume_down` `mute` `play_pause` `next` `prev`，以及字母、数字和符号键。
+
+#### 博联红外（RM mini 3 / RM4 mini）
+
+树莓派通过局域网直接控制博联 RM 红外遥控（协议移植自 broadlink-rm-core，不走云端、无需额外依赖）。设备和红外码保存在 `~/.config/listentoone/ir.json`，不存在时内置三台设备：`ciwo` 次卧（10.0.0.4，RM4 mini）、`zhuwo` 主卧（10.0.0.7，RM4 mini）、`keting` 客厅（10.0.0.11，RM mini 3），以及次卧工作站开关遥控器的 11 个红外码（`pc_power` 电源、`pc_ok`、`pc_volume_up` 等）。点 **+ 预设** 会添加 **打开工作站**（次卧发射 `pc_power`）。
+
+网页编辑器里红外动作下方有 **测试发送**、**学习新按键…**（20 秒内把遥控器对准博联设备按一下，学到的码自动保存并选中）和 **设备在线吗**。命令行：
+
+```bash
+listentoone ir status            # 检查所有红外设备是否在线
+listentoone ir send pc_power     # 发射红外码（默认用码所属的设备）
+listentoone ir learn zhuwo ac_on --label 空调开
+listentoone ir codes             # 列出设备与红外码
+```
+
+设备 IP 变了就改 `ir.json` 里的 `devices`（`key`、`name`、`host`、`mac`、`devtype`）。认证失败通常是博联 App 里开了“锁定设备”，关掉即可。
 
 ### 配置文件
 

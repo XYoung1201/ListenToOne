@@ -12,6 +12,10 @@
   PUT  /api/raw           用原文整体替换 config.json
   POST /api/match         {"text": "打开浏览器"}  只用文字测试匹配
   GET  /api/projector     {"state", "text"}         查询投影仪电源状态（HDMI-CEC）
+  GET  /api/ir            {"devices", "codes", "path"}  博联红外设备与红外码
+  POST /api/ir/send       {"device", "code"}        测试发射红外码
+  POST /api/ir/learn      {"device", "name", "label"}  学习一个红外码（最多等 20 秒）
+  POST /api/ir/status     {"device"}                检查红外设备是否在线
   POST /api/exec          {"id": "选项 id"}       立即执行某个选项的动作
   GET  /api/sample?path=samples/x.wav              下载/试听录音样本
   POST /api/sample/upload {"id", "wav": base64}    上传样本（任意采样率 16 位 WAV）
@@ -38,10 +42,11 @@ import subprocess
 import threading
 import time
 from http import HTTPStatus
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import actions, audio, cec, matcher
+from . import actions, audio, broadlink, cec, matcher
 from .config import DEFAULT_SETTINGS, Config, new_option
 
 log = logging.getLogger(__name__)
@@ -189,6 +194,7 @@ class WebServer:
         return ctx
 
     def _cfg(self) -> Config:
+        broadlink.configure(Path(self.cfg_path).parent / "ir.json")
         return Config(self.cfg_path).load()
 
     def start(self) -> None:
@@ -315,6 +321,9 @@ class _Handler(BaseHTTPRequestHandler):
             settings = {k: v for k, v in cfg.settings.items() if k != "web_password"}
             types = {k: {"label": v[0], "fields": v[1]} for k, v in actions.ACTION_TYPES.items()}
             types["projector"]["choices"] = {"power": cec.POWER_MODES}
+            store = broadlink.load_store()
+            types["ir"]["choices"] = {"device": broadlink.device_labels(store),
+                                      "code": broadlink.code_labels(store)}
             self._json({"settings": settings, "options": cfg.options, "action_types": types,
                         "presets": actions.PRESETS,
                         "exec": self.srv.exec_option is not None})
@@ -329,6 +338,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._error(f"查询失败: {e}", 500)
             self._json({"state": state,
                         "text": "投影仪" + (cec.STATE_LABELS.get(state, state) if state else "没有回应")})
+        elif path == "/api/ir":
+            self.srv._cfg()
+            store = broadlink.load_store()
+            self._json({"devices": store["devices"], "path": str(broadlink.store_path()),
+                        "codes": {k: {"label": v.get("label") or k, "device": v.get("device")}
+                                  for k, v in store["codes"].items()}})
         elif path == "/api/raw":
             cfg = self.srv._cfg()
             self._send(200, cfg.path.read_bytes(), "application/json; charset=utf-8")
@@ -434,6 +449,21 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._error(str(e))
             self._json({"ok": True, "samples": samples})
+        elif path in ("/api/ir/send", "/api/ir/learn", "/api/ir/status"):
+            try:
+                dev = str(data.get("device") or "")
+                if path == "/api/ir/send":
+                    msg = broadlink.send(dev or None, str(data.get("code", "")), int(data.get("repeat") or 1))
+                    self._json({"ok": True, "text": msg})
+                elif path == "/api/ir/status":
+                    self._json({"ok": True, "text": broadlink.status(dev)})
+                else:
+                    e = broadlink.learn(dev, str(data.get("name", "")), str(data.get("label", "")),
+                                        timeout=float(data.get("timeout") or 20))
+                    self._json({"ok": True, "name": e["name"], "label": e["label"], "device": e["device"],
+                                "text": f"已学习红外码「{e['label']}」（{len(e['hex']) // 2} 字节）"})
+            except Exception as e:  # noqa: BLE001
+                return self._error(f"红外操作失败：{e}", 500)
         elif path == "/api/exec":
             if not self.srv.exec_option:
                 return self._error("语音服务未运行，无法执行", 503)
@@ -481,7 +511,7 @@ button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.d{color
 <button class="b p" id="save">保存</button><span id="status"></span></header>
 <main>
 <section id="t-opts"><div class="grid">
- <div class="card"><div class="row" style="justify-content:space-between"><b>候选项</b><span class="row"><button class="b" id="preset" title="添加内置的投影仪开/关/状态选项">+ 投影仪</button><button class="b" id="add">+ 新增</button></span></div><div class="list" id="list"></div></div>
+ <div class="card"><div class="row" style="justify-content:space-between"><b>候选项</b><span class="row"><button class="b" id="preset" title="添加内置选项：投影仪开/关/状态、打开工作站（红外）">+ 预设</button><button class="b" id="add">+ 新增</button></span></div><div class="list" id="list"></div></div>
  <div class="card" id="editor"></div></div></section>
 <section id="t-set" class="hidden"><div class="card" id="settings"></div></section>
 <section id="t-raw" class="hidden"><div class="card"><p class="mut">直接编辑 config.json。点「保存」会用这里的内容整体替换配置。</p>
@@ -502,10 +532,11 @@ function renderList(){$('#list').innerHTML=C.options.map((o,i)=>`<div data-i="${
  $('#list').querySelectorAll('div[data-i]').forEach(d=>d.onclick=()=>{cur=+d.dataset.i;render()})}
 function fieldInput(a,k,v,ai){const id=`f${ai}_${k}`;
  const ch=((C.action_types[a.type]||{}).choices||{})[k];
- if(ch)return `<div><label>${k}</label><select data-k="${k}" data-a="${ai}" data-t="str">${Object.entries(ch).map(([cv,cl])=>`<option value="${cv}" ${a[k]===cv?'selected':''}>${esc(cl)}</option>`).join('')}</select></div>`;
+ if(ch){const ent=Object.entries(ch);if(a[k]!=null&&a[k]!==''&&!(a[k] in ch))ent.unshift([a[k],String(a[k]).length>24?String(a[k]).slice(0,16)+'…（原始码）':a[k]]);
+  return `<div class="${k==='code'?'w':''}"><label>${k}</label><select data-k="${k}" data-a="${ai}" data-t="str">${ent.map(([cv,cl])=>`<option value="${esc(cv)}" ${a[k]===cv?'selected':''}>${esc(cl)}</option>`).join('')}</select></div>`}
  if(typeof v==='boolean'||k==='wait')return `<div><label>${k}</label><select data-k="${k}" data-a="${ai}" data-t="bool"><option value="false" ${!a[k]?'selected':''}>否</option><option value="true" ${a[k]?'selected':''}>是</option></select></div>`;
  if(k==='events')return `<div><label>events</label><div class="mut">${(a.events||[]).length} 个录制事件（在树莓派的图形界面里录制）</div></div>`;
- const num=typeof v==='number'||['x','y','dx','dy','count','seconds','speed'].includes(k);
+ const num=typeof v==='number'||['x','y','dx','dy','count','seconds','speed','repeat'].includes(k);
  return `<div class="${['url','command','text','target','keys'].includes(k)?'w':''}"><label>${k}</label><input data-k="${k}" data-a="${ai}" data-t="${num?'num':'str'}" value="${esc(a[k]??'')}" ${num?'inputmode="decimal"':''}></div>`}
 function renderEditor(){const o=C.options[cur];const E=$('#editor');if(!o){E.innerHTML='<p class="mut">点击「+ 新增」创建一个选项</p>';return}
  const T=C.action_types;
@@ -522,7 +553,7 @@ function renderEditor(){const o=C.options[cur];const E=$('#editor');if(!o){E.inn
  <div class="row"><select id="newtype">${Object.entries(T).filter(([k])=>k!=='macro').map(([k,v])=>`<option value="${k}">${esc(v.label)}</option>`).join('')}</select><button class="b" id="addact">+ 添加</button></div></div>
  <div id="acts">${(o.actions||[]).map((a,ai)=>`<div class="act"><div class="row" style="justify-content:space-between"><b>${ai+1}. ${esc((T[a.type]||{label:a.type}).label)}</b>
  <span class="row"><button class="b" data-mv="${ai}" data-d="-1">↑</button><button class="b" data-mv="${ai}" data-d="1">↓</button><button class="b d" data-del="${ai}">删除</button></span></div>
- <div class="f">${Object.keys(Object.assign({},(T[a.type]||{}).fields,a)).filter(k=>k!=='type').map(k=>fieldInput(a,k,((T[a.type]||{}).fields||{})[k],ai)).join('')}</div></div>`).join('')||'<p class="mut">还没有动作</p>'}</div>
+ <div class="f">${Object.keys(Object.assign({},(T[a.type]||{}).fields,a)).filter(k=>k!=='type').map(k=>fieldInput(a,k,((T[a.type]||{}).fields||{})[k],ai)).join('')}</div>${a.type==='ir'?`<div class="row" style="margin-top:6px"><button class="b" data-irsend="${ai}">测试发送</button><button class="b" data-irlearn="${ai}">学习新按键…</button><button class="b" data-irst="${ai}">设备在线吗</button></div>`:''}</div>`).join('')||'<p class="mut">还没有动作</p>'}</div>
  <div class="row" style="margin-top:14px;justify-content:space-between"><span class="row">${C.exec?'<button class="b" id="run">▶ 立即执行（先保存）</button>':''}${(o.actions||[]).some(a=>a.type==='projector')?'<button class="b" id="pjst">查询投影仪状态</button>':''}</span>
  <span class="row"><button class="b" id="dup">复制</button><button class="b" id="up">上移</button><button class="b" id="down">下移</button><button class="b d" id="delopt">删除选项</button></span></div>`;
  $('#o-name').oninput=e=>{o.name=e.target.value;mark();renderList()};
@@ -539,6 +570,11 @@ function renderEditor(){const o=C.options[cur];const E=$('#editor');if(!o){E.inn
  $('#up').onclick=()=>{if(cur>0){[C.options[cur-1],C.options[cur]]=[C.options[cur],C.options[cur-1]];cur--;mark();render()}};
  $('#down').onclick=()=>{if(cur<C.options.length-1){[C.options[cur+1],C.options[cur]]=[C.options[cur],C.options[cur+1]];cur++;mark();render()}};
  bindSamples(o);
+ E.querySelectorAll('[data-irsend]').forEach(b=>b.onclick=async()=>{const a=o.actions[+b.dataset.irsend];st('正在发送红外…');try{const r=await api('POST','/api/ir/send',{device:a.device,code:a.code,repeat:a.repeat});st(r.text)}catch(e){st(e.message,1)}});
+ E.querySelectorAll('[data-irst]').forEach(b=>b.onclick=async()=>{const a=o.actions[+b.dataset.irst];st('正在连接红外设备…');try{const r=await api('POST','/api/ir/status',{device:a.device});st(r.text)}catch(e){st(e.message,1)}});
+ E.querySelectorAll('[data-irlearn]').forEach(b=>b.onclick=async()=>{const a=o.actions[+b.dataset.irlearn];const label=prompt('给这个按键起个名字（例如：空调开）');if(!label)return;
+  const name=a.device+'_'+Date.now().toString(36);st('请在 20 秒内把遥控器对准博联设备按一下要学习的键…');
+  try{const r=await api('POST','/api/ir/learn',{device:a.device,name,label});C.action_types.ir.choices.code[r.name]=r.label;a.code=r.name;mark();renderEditor();st(r.text+'，记得保存')}catch(e){st(e.message,1)}});
  if($('#pjst'))$('#pjst').onclick=async()=>{st('正在查询投影仪…');try{const r=await api('GET','/api/projector');st(r.text)}catch(e){st(e.message,1)}};
  if($('#run'))$('#run').onclick=async()=>{if(dirty){alert('请先保存');return}try{await api('POST','/api/exec',{id:o.id});st('已执行「'+o.name+'」')}catch(e){st(e.message,1)}};
 }
@@ -572,8 +608,8 @@ function renderSettings(){const S=C.settings;$('#settings').innerHTML=`<p class=
   S[k]=t==='bool'?el.value==='true':t==='num'?Number(el.value):(t==='null'&&el.value===''?null:el.value);if(k==='web_password'&&!el.value)delete S[k];mark()})}
 async function loadRaw(){const r=await fetch(location.origin+'/api/raw');$('#raw').value=await r.text();st('已读取原始配置')}
 $('#preset').onclick=()=>{const have=new Set(C.options.map(o=>o.name));const add=(C.presets||[]).filter(p=>!have.has(p.name));
- if(!add.length){st('投影仪预设已经都在列表里了');return}
- add.forEach(p=>C.options.push(Object.assign({pinyin:'',samples:[],enabled:true},JSON.parse(JSON.stringify(p)))));cur=C.options.length-add.length;mark();render();st(`已添加 ${add.length} 个投影仪选项，记得保存`)};
+ if(!add.length){st('内置预设已经都在列表里了');return}
+ add.forEach(p=>C.options.push(Object.assign({pinyin:'',samples:[],enabled:true},JSON.parse(JSON.stringify(p)))));cur=C.options.length-add.length;mark();render();st(`已添加 ${add.length} 个预设选项，记得保存`)};
 $('#add').onclick=()=>{C.options.push({name:'新选项',pinyin:'',aliases:[],samples:[],enabled:true,actions:[]});cur=C.options.length-1;mark();render();$('#o-name').select()};
 async function saveAll(){if(tab==='raw'){let d;try{d=JSON.parse($('#raw').value)}catch(e){throw new Error('JSON 格式错误：'+e.message)}
   await api('PUT','/api/raw',d)}else{await api('PUT','/api/config',{settings:C.settings,options:C.options})}

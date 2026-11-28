@@ -105,6 +105,37 @@ def cmd_exec(args, cfg):
     inj.close()
 
 
+def cmd_ir(args, cfg):
+    """博联红外：status / send / learn / codes。"""
+    from . import broadlink
+    broadlink.configure(cfg.path.parent / "ir.json")
+    try:
+        if args.ir_cmd == "codes":
+            store = broadlink.load_store()
+            print(f"配置文件: {broadlink.store_path()}")
+            for d in store["devices"]:
+                print(f"  设备 {d['key']:<8} {d.get('name', '')}  {d['host']}  {d['mac']}  {d.get('devtype')}")
+            for k, v in store["codes"].items():
+                print(f"  红外码 {k:<16} {v.get('label', '')}  [{v.get('device', '')}]")
+        elif args.ir_cmd == "status":
+            store = broadlink.load_store()
+            for d in store["devices"]:
+                if args.device and not broadlink.find_device(args.device, store) is d:
+                    continue
+                try:
+                    print(broadlink.status(d["key"]))
+                except Exception as e:  # noqa: BLE001
+                    print(f"{d.get('name') or d['key']}（{d['host']}）不可用：{e}")
+        elif args.ir_cmd == "send":
+            print(broadlink.send(args.device, args.code, args.repeat))
+        elif args.ir_cmd == "learn":
+            print(f"请在 {args.timeout:.0f} 秒内把遥控器对准设备按一下……")
+            e = broadlink.learn(args.device, args.name, args.label or "", timeout=args.timeout)
+            print(f"已保存红外码 {e['name']}（{len(e['hex']) // 2} 字节）到 {broadlink.store_path()}")
+    except broadlink.BroadlinkError as e:
+        sys.exit(str(e))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="listentoone", description="按住 Ctrl 说话，触发预设动作（树莓派 5）")
     p.add_argument("--config", default=str(CONFIG_FILE), help="配置文件路径")
@@ -126,11 +157,25 @@ def main(argv=None):
     ex = sub.add_parser("exec", help="直接执行某个选项的动作")
     ex.add_argument("name")
     ex.add_argument("--delay", type=float, default=1)
+    ir = sub.add_parser("ir", help="博联红外遥控：status / send / learn / codes")
+    irs = ir.add_subparsers(dest="ir_cmd", required=True)
+    s1 = irs.add_parser("status", help="检查红外设备是否在线")
+    s1.add_argument("device", nargs="?")
+    s2 = irs.add_parser("send", help="发射红外码")
+    s2.add_argument("code", help="红外码名称（如 pc_power）或 hex")
+    s2.add_argument("--device", default=None, help="设备（默认用红外码记录的设备）")
+    s2.add_argument("--repeat", type=int, default=1)
+    s3 = irs.add_parser("learn", help="学习一个红外码")
+    s3.add_argument("device")
+    s3.add_argument("name")
+    s3.add_argument("--label", default="")
+    s3.add_argument("--timeout", type=float, default=20)
+    irs.add_parser("codes", help="列出设备与红外码")
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
     cfg = Config(args.config).load()
     handler = {"run": cmd_run, "gui": cmd_gui, "devices": cmd_devices, "web": cmd_web, "match": cmd_match,
-               "test": cmd_test, "record-macro": cmd_record_macro, "exec": cmd_exec}.get(args.cmd or "run")
+               "test": cmd_test, "record-macro": cmd_record_macro, "exec": cmd_exec, "ir": cmd_ir}.get(args.cmd or "run")
     if args.cmd is None:
         args.dry_run = False
     handler(args, cfg)

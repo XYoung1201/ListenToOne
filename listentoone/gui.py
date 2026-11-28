@@ -242,6 +242,15 @@ class ActionDialog(tk.Toplevel):
         self._hint("通过 HDMI-CEC 控制投影仪：on=开机，off=关机（待机），toggle=开着就关、关着就开，"
                    "status=查询状态并弹出通知。使用哪个 HDMI 口在设置里的 cec_device 修改。")
 
+    def _build_ir(self):
+        store = actions.broadlink.load_store()
+        self._combo("设备", "device", [d["key"] for d in store["devices"]])
+        self._combo("红外码", "code", list(store["codes"]))
+        self._entry("重复次数", "repeat", 10)
+        self._hint("通过局域网里的博联 RM 红外遥控发射红外码。设备和红外码保存在 "
+                   f"{actions.broadlink.store_path()}，可在网页编辑器里点「学习新按键」学习新的码；"
+                   "红外码也可以直接填博联格式的 hex（26 开头）。pc_power = 次卧工作站电源。")
+
     def _build_macro(self):
         self._entry("回放速度倍数", "speed", 10)
         ttk.Label(self.frm, text="事件 (JSON)").grid(row=self.row, column=0, sticky="nw")
@@ -271,7 +280,7 @@ class ActionDialog(tk.Toplevel):
                 val = v.get()
                 if k in ("x", "y"):
                     a[k] = int(float(val)) if str(val).strip() not in ("", "None") else None
-                elif k in ("count", "dy", "dx"):
+                elif k in ("count", "dy", "dx", "repeat"):
                     a[k] = int(float(val or 0))
                 elif k in ("seconds", "speed"):
                     a[k] = float(val or 0)
@@ -384,6 +393,7 @@ class SettingsDialog(tk.Toplevel):
 class App:
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        actions.broadlink.configure(cfg.path.parent / "ir.json")
         self.root = tk.Tk()
         self.root.title("ListenToOne 语音指令配置")
         self.root.geometry("980x640")

@@ -14,6 +14,7 @@
   scroll      {"dy": -3, "dx": 0}                     滚轮（正数向上）
   delay       {"seconds": 0.5}                        等待
   macro       {"events": [...], "speed": 1.0}         回放录制的键鼠宏
+  projector   {"power": "on"}                         投影仪电源（HDMI-CEC）：on / off / toggle / status
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ import subprocess
 import time
 import webbrowser
 
-from . import keys
+from . import cec, keys
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,15 @@ ACTION_TYPES = {
     "scroll": ("滚轮", {"dy": -3, "dx": 0}),
     "delay": ("等待", {"seconds": 0.5}),
     "macro": ("键鼠宏", {"events": [], "speed": 1.0}),
+    "projector": ("投影仪电源", {"power": "on"}),
 }
+
+# 内置预设：网页编辑器/图形界面里一键添加
+PRESETS = [
+    {"name": "打开投影仪", "aliases": ["开投影仪", "打开投影"], "actions": [{"type": "projector", "power": "on"}]},
+    {"name": "关闭投影仪", "aliases": ["关投影仪", "关闭投影"], "actions": [{"type": "projector", "power": "off"}]},
+    {"name": "投影仪状态", "aliases": ["投影仪开着吗"], "actions": [{"type": "projector", "power": "status"}]},
+]
 
 
 def describe(a: dict) -> str:
@@ -71,6 +80,9 @@ def describe(a: dict) -> str:
         return f"{label}: dy={a.get('dy', 0)} dx={a.get('dx', 0)}"
     if t == "delay":
         return f"{label}: {a.get('seconds', 0)} 秒"
+    if t == "projector":
+        m = a.get("power", "on")
+        return f"{label}: {cec.POWER_MODES.get(m, m)}"
     if t == "macro":
         ev = a.get("events", [])
         dur = ev[-1].get("t", 0) if ev else 0
@@ -86,6 +98,15 @@ def _spawn(cmd, shell: bool, wait: bool = False):
     if wait:
         p.wait()
     return p
+
+
+def _notify(title: str, body: str = ""):
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(["notify-send", "-a", "ListenToOne", "-t", "4000", title, body],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def open_target(target: str):
@@ -173,6 +194,8 @@ def run_action(a: dict, injector):
         time.sleep(float(a.get("seconds", 0)))
     elif t == "macro":
         play_macro(a.get("events", []), injector, a.get("speed", 1.0))
+    elif t == "projector":
+        cec.run(a.get("power", "on"), notify=_notify)
     else:
         raise ValueError(f"未知动作类型: {t}")
 

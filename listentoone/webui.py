@@ -11,6 +11,7 @@
   GET  /api/raw           config.json 原文
   PUT  /api/raw           用原文整体替换 config.json
   POST /api/match         {"text": "打开浏览器"}  只用文字测试匹配
+  GET  /api/projector     {"state", "text"}         查询投影仪电源状态（HDMI-CEC）
   POST /api/exec          {"id": "选项 id"}       立即执行某个选项的动作
   GET  /api/sample?path=samples/x.wav              下载/试听录音样本
   POST /api/sample/upload {"id", "wav": base64}    上传样本（任意采样率 16 位 WAV）
@@ -40,7 +41,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import actions, audio, matcher
+from . import actions, audio, cec, matcher
 from .config import DEFAULT_SETTINGS, Config, new_option
 
 log = logging.getLogger(__name__)
@@ -313,8 +314,21 @@ class _Handler(BaseHTTPRequestHandler):
             cfg = self.srv._cfg()
             settings = {k: v for k, v in cfg.settings.items() if k != "web_password"}
             types = {k: {"label": v[0], "fields": v[1]} for k, v in actions.ACTION_TYPES.items()}
+            types["projector"]["choices"] = {"power": cec.POWER_MODES}
             self._json({"settings": settings, "options": cfg.options, "action_types": types,
+                        "presets": actions.PRESETS,
                         "exec": self.srv.exec_option is not None})
+        elif path == "/api/projector":
+            cfg = self.srv._cfg()
+            cec.configure(cfg.settings.get("cec_device"), cfg.settings.get("cec_address"))
+            if not cec.available():
+                return self._error(f"没有找到 /dev/cec{cec._conf['device']} 或 cec-ctl", 503)
+            try:
+                state = cec.power_status()
+            except Exception as e:  # noqa: BLE001
+                return self._error(f"查询失败: {e}", 500)
+            self._json({"state": state,
+                        "text": "投影仪" + (cec.STATE_LABELS.get(state, state) if state else "没有回应")})
         elif path == "/api/raw":
             cfg = self.srv._cfg()
             self._send(200, cfg.path.read_bytes(), "application/json; charset=utf-8")
@@ -467,7 +481,7 @@ button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.d{color
 <button class="b p" id="save">保存</button><span id="status"></span></header>
 <main>
 <section id="t-opts"><div class="grid">
- <div class="card"><div class="row" style="justify-content:space-between"><b>候选项</b><button class="b" id="add">+ 新增</button></div><div class="list" id="list"></div></div>
+ <div class="card"><div class="row" style="justify-content:space-between"><b>候选项</b><span class="row"><button class="b" id="preset" title="添加内置的投影仪开/关/状态选项">+ 投影仪</button><button class="b" id="add">+ 新增</button></span></div><div class="list" id="list"></div></div>
  <div class="card" id="editor"></div></div></section>
 <section id="t-set" class="hidden"><div class="card" id="settings"></div></section>
 <section id="t-raw" class="hidden"><div class="card"><p class="mut">直接编辑 config.json。点「保存」会用这里的内容整体替换配置。</p>
@@ -487,6 +501,8 @@ function render(){renderList();renderEditor();renderSettings()}
 function renderList(){$('#list').innerHTML=C.options.map((o,i)=>`<div data-i="${i}" class="${i==cur?'on':''} ${o.enabled===false?'off':''}"><span>${esc(o.name)||'<i class="mut">（未命名）</i>'}</span><span class="mut">${(o.actions||[]).length}</span></div>`).join('')||'<p class="mut">还没有选项</p>';
  $('#list').querySelectorAll('div[data-i]').forEach(d=>d.onclick=()=>{cur=+d.dataset.i;render()})}
 function fieldInput(a,k,v,ai){const id=`f${ai}_${k}`;
+ const ch=((C.action_types[a.type]||{}).choices||{})[k];
+ if(ch)return `<div><label>${k}</label><select data-k="${k}" data-a="${ai}" data-t="str">${Object.entries(ch).map(([cv,cl])=>`<option value="${cv}" ${a[k]===cv?'selected':''}>${esc(cl)}</option>`).join('')}</select></div>`;
  if(typeof v==='boolean'||k==='wait')return `<div><label>${k}</label><select data-k="${k}" data-a="${ai}" data-t="bool"><option value="false" ${!a[k]?'selected':''}>否</option><option value="true" ${a[k]?'selected':''}>是</option></select></div>`;
  if(k==='events')return `<div><label>events</label><div class="mut">${(a.events||[]).length} 个录制事件（在树莓派的图形界面里录制）</div></div>`;
  const num=typeof v==='number'||['x','y','dx','dy','count','seconds','speed'].includes(k);
@@ -507,7 +523,7 @@ function renderEditor(){const o=C.options[cur];const E=$('#editor');if(!o){E.inn
  <div id="acts">${(o.actions||[]).map((a,ai)=>`<div class="act"><div class="row" style="justify-content:space-between"><b>${ai+1}. ${esc((T[a.type]||{label:a.type}).label)}</b>
  <span class="row"><button class="b" data-mv="${ai}" data-d="-1">↑</button><button class="b" data-mv="${ai}" data-d="1">↓</button><button class="b d" data-del="${ai}">删除</button></span></div>
  <div class="f">${Object.keys(Object.assign({},(T[a.type]||{}).fields,a)).filter(k=>k!=='type').map(k=>fieldInput(a,k,((T[a.type]||{}).fields||{})[k],ai)).join('')}</div></div>`).join('')||'<p class="mut">还没有动作</p>'}</div>
- <div class="row" style="margin-top:14px;justify-content:space-between"><span class="row">${C.exec?'<button class="b" id="run">▶ 立即执行（先保存）</button>':''}</span>
+ <div class="row" style="margin-top:14px;justify-content:space-between"><span class="row">${C.exec?'<button class="b" id="run">▶ 立即执行（先保存）</button>':''}${(o.actions||[]).some(a=>a.type==='projector')?'<button class="b" id="pjst">查询投影仪状态</button>':''}</span>
  <span class="row"><button class="b" id="dup">复制</button><button class="b" id="up">上移</button><button class="b" id="down">下移</button><button class="b d" id="delopt">删除选项</button></span></div>`;
  $('#o-name').oninput=e=>{o.name=e.target.value;mark();renderList()};
  $('#o-en').onchange=e=>{o.enabled=e.target.value==='true';mark();renderList()};
@@ -523,6 +539,7 @@ function renderEditor(){const o=C.options[cur];const E=$('#editor');if(!o){E.inn
  $('#up').onclick=()=>{if(cur>0){[C.options[cur-1],C.options[cur]]=[C.options[cur],C.options[cur-1]];cur--;mark();render()}};
  $('#down').onclick=()=>{if(cur<C.options.length-1){[C.options[cur+1],C.options[cur]]=[C.options[cur],C.options[cur+1]];cur++;mark();render()}};
  bindSamples(o);
+ if($('#pjst'))$('#pjst').onclick=async()=>{st('正在查询投影仪…');try{const r=await api('GET','/api/projector');st(r.text)}catch(e){st(e.message,1)}};
  if($('#run'))$('#run').onclick=async()=>{if(dirty){alert('请先保存');return}try{await api('POST','/api/exec',{id:o.id});st('已执行「'+o.name+'」')}catch(e){st(e.message,1)}};
 }
 function setSamples(o,list){o.samples=list;renderEditor()}
@@ -554,6 +571,9 @@ function renderSettings(){const S=C.settings;$('#settings').innerHTML=`<p class=
  $('#settings').querySelectorAll('[data-s]').forEach(el=>el.oninput=el.onchange=()=>{const k=el.dataset.s,t=el.dataset.t;
   S[k]=t==='bool'?el.value==='true':t==='num'?Number(el.value):(t==='null'&&el.value===''?null:el.value);if(k==='web_password'&&!el.value)delete S[k];mark()})}
 async function loadRaw(){const r=await fetch(location.origin+'/api/raw');$('#raw').value=await r.text();st('已读取原始配置')}
+$('#preset').onclick=()=>{const have=new Set(C.options.map(o=>o.name));const add=(C.presets||[]).filter(p=>!have.has(p.name));
+ if(!add.length){st('投影仪预设已经都在列表里了');return}
+ add.forEach(p=>C.options.push(Object.assign({pinyin:'',samples:[],enabled:true},JSON.parse(JSON.stringify(p)))));cur=C.options.length-add.length;mark();render();st(`已添加 ${add.length} 个投影仪选项，记得保存`)};
 $('#add').onclick=()=>{C.options.push({name:'新选项',pinyin:'',aliases:[],samples:[],enabled:true,actions:[]});cur=C.options.length-1;mark();render();$('#o-name').select()};
 async function saveAll(){if(tab==='raw'){let d;try{d=JSON.parse($('#raw').value)}catch(e){throw new Error('JSON 格式错误：'+e.message)}
   await api('PUT','/api/raw',d)}else{await api('PUT','/api/config',{settings:C.settings,options:C.options})}

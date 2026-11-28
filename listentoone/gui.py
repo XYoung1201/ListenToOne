@@ -237,6 +237,11 @@ class ActionDialog(tk.Toplevel):
     def _build_delay(self):
         self._entry("等待秒数", "seconds", 10)
 
+    def _build_projector(self):
+        self._combo("电源", "power", list(actions.cec.POWER_MODES))
+        self._hint("通过 HDMI-CEC 控制投影仪：on=开机，off=关机（待机），toggle=开着就关、关着就开，"
+                   "status=查询状态并弹出通知。使用哪个 HDMI 口在设置里的 cec_device 修改。")
+
     def _build_macro(self):
         self._entry("回放速度倍数", "speed", 10)
         ttk.Label(self.frm, text="事件 (JSON)").grid(row=self.row, column=0, sticky="nw")
@@ -278,6 +283,8 @@ class ActionDialog(tk.Toplevel):
                 a["events"] = json.loads(self.text.get("1.0", "end"))
             if a["type"] == "mouse_move" and (a.get("x") is None or a.get("y") is None):
                 raise ValueError("请填写坐标")
+            if a["type"] == "projector" and a.get("power") not in actions.cec.POWER_MODES:
+                raise ValueError("电源只能是 on / off / toggle / status")
             if a["type"] == "hotkey":
                 bad = [k for k in keys.parse_combo(a["keys"]) if not keys.is_known(k)]
                 if bad:

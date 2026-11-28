@@ -28,7 +28,7 @@ say() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 say "安装系统依赖（需要 sudo）"
 sudo apt-get update
 PKGS=(python3-venv python3-pip python3-tk python3-numpy python3-evdev python3-dev
-      libportaudio2 pulseaudio-utils unzip wget libnotify-bin wl-clipboard wtype xdotool xclip wlr-randr)
+      libportaudio2 pulseaudio-utils unzip wget libnotify-bin wl-clipboard wtype xdotool xclip wlr-randr v4l-utils)
 for p in "${PKGS[@]}"; do
   sudo apt-get install -y "$p" || echo "  (跳过不可用的软件包 $p)"
 done
@@ -65,7 +65,7 @@ sudo modprobe uinput || true
 echo 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
   | sudo tee /etc/udev/rules.d/99-listentoone-uinput.rules >/dev/null
 sudo udevadm control --reload-rules && sudo udevadm trigger || true
-sudo usermod -aG input "$USER"
+sudo usermod -aG input,video "$USER"   # video：访问 /dev/cec*（投影仪 HDMI-CEC）
 
 say "安装命令 ~/.local/bin/listentoone"
 mkdir -p "$HOME/.local/bin"

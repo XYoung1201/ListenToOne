@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from . import actions, audio, matcher
+from . import actions, audio, cec, matcher
 from .asr import Recognizer
 from .config import Config
 from .injector import create_injector
@@ -105,6 +105,7 @@ class Daemon:
                 self.ptt.min_hold = float(self.cfg.settings.get("min_hold", 0.35))
                 if self.dictation:
                     self.ptt.dictation_key = self.cfg.settings.get("dictation_key", "alt")
+                cec.configure(self.cfg.settings.get("cec_device"), self.cfg.settings.get("cec_address"))
                 log.info("配置已重新加载（%d 个选项）", len(self.cfg.options))
             except Exception as e:  # noqa: BLE001
                 log.error("重新加载配置失败: %s", e)
@@ -203,6 +204,10 @@ class Daemon:
             return None
 
     def run(self):
+        s = self.cfg.settings
+        cec.configure(s.get("cec_device"), s.get("cec_address"))
+        if s.get("cec_init", True):
+            cec.init_async()
         self.ptt.start()
         self.web = self._start_web()
         trig = self.cfg.settings.get("trigger_key", "ctrl")

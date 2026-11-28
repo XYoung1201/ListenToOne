@@ -58,6 +58,11 @@ DEFAULT_SETTINGS = {
     "dictation_threads": 4,
     # 识别语言：auto / zh / en / ja / ko / yue
     "dictation_language": "auto",
+    # 投影仪 HDMI-CEC：树莓派 5 的 HDMI0=0、HDMI1=1；投影仪/电视的逻辑地址一般是 0
+    "cec_device": 1,
+    "cec_address": 0,
+    # 服务启动时自动执行 cec-ctl --playback 注册（重启后必须重新注册）
+    "cec_init": True,
     # 局域网网页编辑器（语音服务运行时开启）：http(s)://树莓派IP:端口/
     "web_enabled": True,
     "web_port": 8765,

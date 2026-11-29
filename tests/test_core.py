@@ -258,6 +258,18 @@ def test_ptt_key_held_before_suppression_does_not_restart():
     assert got == []
 
 
+def test_wtype_reserves_escape_keycode(monkeypatch):
+    """wtype 的第一个字符会分到 evdev 键码 1（Esc），Chromium 会吞掉它；命令必须先占掉这个键码。"""
+    from listentoone import injector
+    calls = []
+    monkeypatch.setattr(injector, "session_type", lambda: "wayland")
+    monkeypatch.setattr(injector, "_xwayland_window_focused", lambda: False)
+    monkeypatch.setattr(injector.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(injector.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    assert injector.BaseInjector()._type_unicode_external("庆余年第二季")
+    assert calls == [["wtype", "-p", "F24", "--", "庆余年第二季"]]
+
+
 def test_wake_padding_for_bluetooth_and_suspended_sinks():
     from listentoone.audio import wake_padding
     assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "IDLE") >= 0.5

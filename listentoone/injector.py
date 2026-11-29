@@ -128,10 +128,12 @@ class BaseInjector:
             # wtype 自定义键表对 Xwayland 窗口无效（会打出乱码），X11 窗口用 xdotool
             cmd = ["xdotool", "type", "--delay", "10", text]
         elif st == "wayland" and shutil.which("wtype"):
-            # wtype 每次新建虚拟键盘、上传键表后立刻打字；Chromium 等客户端还没处理完新键表，
-            # 第一个字会被丢掉（树莓派实测“庆余年”→“余年”）。先停 150ms 再打字；
+            # wtype 按出现顺序给字符分配键码，第一个字符总是分到 evdev 键码 1（Esc）。
+            # Chromium 看到 code=Escape 的按键不会输入文字，于是第一个字被吞
+            # （影视搜索框实测“庆余年第二季”→“余年第二季”，按键记录为 key=庆 code=Escape）。
+            # 先“松开”一个用不到的 F24 占掉键码 1（只有 keyup，不触发任何操作），正文从键码 2 开始。
             # “--” 防止以 - 开头的文本被当成参数。
-            cmd = ["wtype", "-s", "150", "--", text]
+            cmd = ["wtype", "-p", "F24", "--", text]
         elif st == "x11" and shutil.which("xdotool"):
             cmd = ["xdotool", "type", "--delay", "10", text]
         if cmd:

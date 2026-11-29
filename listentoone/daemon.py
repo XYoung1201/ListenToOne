@@ -120,6 +120,10 @@ class Daemon:
             if live:
                 live.cancel()
             return
+        peak = int(abs(clip.astype("int32")).max()) if clip.size else 0
+        if peak < int(s.get("silent_peak", 30)):
+            log.warning("这次录到的声音几乎为零（峰值 %d）：麦克风没有送来声音。"
+                        "用的是天气 Pi 网络麦克风时，多半是那边的麦克风卡住了", peak)
         t0 = time.time()
         phrases = [p for o in opts for p in matcher.option_phrases(o)] if s.get("use_grammar", True) else None
         heard = self.recognizer.recognize(clip, phrases, live)

@@ -256,3 +256,12 @@ def test_ptt_key_held_before_suppression_does_not_restart():
     ptt.suppressed.set()
     ptt.suppressed.clear()
     assert got == []
+
+
+def test_wake_padding_for_bluetooth_and_suspended_sinks():
+    from listentoone.audio import wake_padding
+    assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "IDLE") >= 0.5
+    assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "SUSPENDED") >= 0.5
+    assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "RUNNING") == 0
+    assert wake_padding("alsa_output.hdmi-stereo", "SUSPENDED") == 0.4
+    assert wake_padding("alsa_output.hdmi-stereo", "IDLE") == 0

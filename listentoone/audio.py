@@ -287,19 +287,41 @@ def load_wav_16k(path: Path | str) -> np.ndarray:
     return resample(a, sr, TARGET_SR)
 
 
-def _default_sink_suspended() -> bool:
+def _default_sink_state() -> tuple[str, str]:
+    """(默认输出设备名, 状态 RUNNING/IDLE/SUSPENDED)，查不到返回空字符串。"""
     try:
         sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True,
                               timeout=2).stdout.strip()
         out = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True,
                              timeout=2).stdout
     except Exception:  # noqa: BLE001
-        return False
+        return "", ""
     for line in out.splitlines():
-        parts = line.split("	")
+        parts = line.split("\t")
         if len(parts) >= 5 and parts[1] == sink:
-            return parts[-1].strip() == "SUSPENDED"
-    return False
+            return sink, parts[-1].strip()
+    return sink, ""
+
+
+def _default_sink_suspended() -> bool:
+    return _default_sink_state()[1] == "SUSPENDED"
+
+
+def wake_padding(sink: str, state: str) -> float:
+    """播放前要垫多少秒静音，免得短促的提示音被输出设备“吃掉”。
+
+    - 设备休眠（SUSPENDED）：唤醒要几百毫秒。
+    - 蓝牙音箱只要当前没在放声音（IDLE 也算）：PipeWire 要重新开始 A2DP 传输，
+      音箱自己的功放也会在安静一阵后关掉，开头约半秒都会被吞掉。实测 IDLE 状态下
+      80 ms 的“滴”经常完全听不到。
+    """
+    if state == "RUNNING":
+        return 0.0
+    if sink.startswith("bluez_"):
+        return 0.6
+    if state == "SUSPENDED":
+        return 0.4
+    return 0.0
 
 
 def play(audio: np.ndarray, sr: int = TARGET_SR, blocking: bool = False) -> None:
@@ -307,10 +329,9 @@ def play(audio: np.ndarray, sr: int = TARGET_SR, blocking: bool = False) -> None
     比如蓝牙音箱），否则用 PortAudio。"""
     audio = np.asarray(audio, dtype=np.int16)
     if pulse_available():
-        if _default_sink_suspended():
-            # 蓝牙音箱等输出设备休眠后需要几百毫秒才能唤醒，开头的声音会被吞掉，
-            # 短促的提示音就完全听不到了。休眠时在前面垫一段静音。
-            audio = np.concatenate([np.zeros(int(sr * 0.4), np.int16), audio])
+        pad = wake_padding(*_default_sink_state())
+        if pad:
+            audio = np.concatenate([np.zeros(int(sr * pad), np.int16), audio])
         try:
             p = subprocess.Popen(["pacat", "--playback", "--raw", "--format=s16le", f"--rate={sr}",
                                   "--channels=1", "--client-name=ListenToOne"],

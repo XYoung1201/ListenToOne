@@ -268,3 +268,12 @@ def test_wtype_reserves_escape_keycode(monkeypatch):
     monkeypatch.setattr(injector.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     assert injector.BaseInjector()._type_unicode_external("庆余年第二季")
     assert calls == [["wtype", "-p", "F24", "--", "庆余年第二季"]]
+
+
+def test_wake_padding_for_bluetooth_and_suspended_sinks():
+    from listentoone.audio import wake_padding
+    assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "IDLE") >= 0.5
+    assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "SUSPENDED") >= 0.5
+    assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "RUNNING") == 0
+    assert wake_padding("alsa_output.hdmi-stereo", "SUSPENDED") == 0.4
+    assert wake_padding("alsa_output.hdmi-stereo", "IDLE") == 0

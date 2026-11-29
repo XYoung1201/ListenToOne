@@ -223,3 +223,36 @@ def test_ptt_logs_why_a_held_press_was_discarded(caplog):
         ptt._on_event({"e": "key_up", "key": "ctrl_l"})
     assert got == []
     assert "鼠标按钮 other_0x110" in caplog.text and "Pad" in caplog.text
+
+
+def test_ptt_press_during_suppression_starts_when_it_ends():
+    """听写文字还在输入时就按下 Ctrl+Alt：屏蔽一结束就开始听写，不用松开重按。"""
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.05, on_start=lambda: got.append("start"),
+                     on_ready=lambda m: got.append(("ready", m)), on_stop=lambda v, m: got.append((v, m)))
+    ptt.suppressed.set()                      # 正在输入上一段文字
+    _t.sleep(0.01)
+    ptt._on_event({"e": "key_down", "key": "alt_l"})
+    ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+    assert got == []                          # 屏蔽期间不响应
+    ptt.suppressed.clear()                    # 输入结束
+    _t.sleep(0.12)
+    ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+    _t.sleep(0.05)
+    assert got[:2] == ["start", ("ready", "dictation")] and got[-1] == (True, "dictation")
+
+
+def test_ptt_key_held_before_suppression_does_not_restart():
+    """触发这次动作的那一下 Ctrl 如果还没松开，屏蔽结束时不能又开始一次。"""
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.05, on_start=lambda: got.append("start"),
+                     on_ready=lambda m: None, on_stop=lambda v, m: None)
+    ptt.held["ctrl_l"] = _t.time()
+    _t.sleep(0.01)
+    ptt.suppressed.set()
+    ptt.suppressed.clear()
+    assert got == []

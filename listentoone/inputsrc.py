@@ -180,6 +180,28 @@ def create_source(settings: dict, with_motion: bool = False) -> InputSource:
     return EvdevSource()
 
 
+class _Suppression(threading.Event):
+    """threading.Event，set() 时记下时刻，clear() 时回调 PushToTalk._resume。"""
+
+    def __init__(self, on_clear):
+        super().__init__()
+        self._on_clear = on_clear
+        self.owner_set_at = 0.0
+
+    def set(self):
+        self.owner_set_at = time.time()
+        super().set()
+
+    def clear(self):
+        was_set = self.is_set()
+        super().clear()
+        if was_set:
+            try:
+                self._on_clear()
+            except Exception:  # noqa: BLE001
+                log.exception("恢复按住说话失败")
+
+
 def _key_label(name: str) -> str:
     """日志里只写修饰键/功能键的名字，普通字符键一律写“其他键”，不把打字内容记进日志。"""
     if name in keys.MODIFIER_NAMES or len(name) > 1 and not name.startswith("code_"):
@@ -209,7 +231,8 @@ class PushToTalk:
         self.min_hold = min_hold
         self.dictation_key = dictation_key
         self.on_start, self.on_ready, self.on_stop = on_start, on_ready, on_stop
-        self.suppressed = threading.Event()  # 执行动作期间忽略输入
+        # 执行动作/输入听写文字期间忽略输入；结束时如果 Ctrl 还按着，补上这次按键（见 _resume）
+        self.suppressed = _Suppression(self._resume)
         self.held: dict[str, float] = {}     # 当前物理按住的键 -> 按下时刻
         self._active = False
         self._clean = True
@@ -285,6 +308,34 @@ class PushToTalk:
                             else f"鼠标按钮 {ev.get('button')}" if kind == "btn_down" else "滚轮")
                     self._why = f"按住期间有 {what}" + (f"（来自 {ev['dev']}）" if ev.get("dev") else "")
                 self._clean = False
+
+    def _resume(self):
+        """屏蔽刚结束时调用。
+
+        听写文字是一个字一个字打出来的，用户看到字出来就马上按下一次 Ctrl+Alt，
+        这时往往还在屏蔽期，Ctrl 的“按下”被忽略；等屏蔽结束 Ctrl 虽然还按着，却不会再有
+        “按下”事件，于是怎么按着都没反应，只能松开重按。现在屏蔽结束时如果 Ctrl 仍按着、
+        且是在屏蔽期间按下的，就当作此刻刚按下。
+        """
+        with self._lock:
+            if self._active:
+                return
+            pressed = [t for k, t in self.held.items() if keys.trigger_matches(self.trigger, k)]
+            if not pressed or max(pressed) < self.suppressed.owner_set_at:
+                return  # 没按着，或者屏蔽前就按着了（那是触发这次动作的那一下）
+            now = time.time()
+            self._active, self._clean, self._t0, self._why = True, True, now, ""
+            self._dictation = any(self._is_dict_key(k) for k in self.held)
+            others = [k for k in self.held
+                      if not keys.trigger_matches(self.trigger, k) and not self._is_dict_key(k)]
+            if others:
+                self._clean = False
+                self._why = "按下时还按着 " + "、".join(_key_label(k) for k in others)
+            log.info("上一段执行/输入刚结束时 %s 已按着，补上这次按键", self.trigger)
+            self.on_start()
+            self._timer = threading.Timer(self.min_hold, self._ready)
+            self._timer.daemon = True
+            self._timer.start()
 
     def _stop(self, valid: bool, mode: str):
         self.on_stop(valid, mode)

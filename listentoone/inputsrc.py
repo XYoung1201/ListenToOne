@@ -140,22 +140,22 @@ class EvdevSource(InputSource):
                         down = ev.value == 1
                         if ev.code in btn_map:
                             cb({"e": "btn_down" if down else "btn_up", "button": btn_map[ev.code],
-                                "x": None, "y": None})
+                                "x": None, "y": None, "dev": dev.name})
                         elif ev.code >= 0x100:  # 其他鼠标/手柄按钮
-                            cb({"e": "btn_down" if down else "btn_up", "button": "other",
-                                "x": None, "y": None})
+                            cb({"e": "btn_down" if down else "btn_up", "button": f"other_0x{ev.code:x}",
+                                "x": None, "y": None, "dev": dev.name})
                         else:
                             name = keys.from_evdev(ev.code) or f"code_{ev.code}"
-                            cb({"e": "key_down" if down else "key_up", "key": name})
+                            cb({"e": "key_down" if down else "key_up", "key": name, "dev": dev.name})
                     elif ev.type == e.EV_REL:
                         if ev.code == e.REL_X:
                             cb({"e": "rmove", "dx": ev.value, "dy": 0})
                         elif ev.code == e.REL_Y:
                             cb({"e": "rmove", "dx": 0, "dy": ev.value})
                         elif ev.code == e.REL_WHEEL:
-                            cb({"e": "scroll", "dx": 0, "dy": ev.value})
+                            cb({"e": "scroll", "dx": 0, "dy": ev.value, "dev": dev.name})
                         elif ev.code == e.REL_HWHEEL:
-                            cb({"e": "scroll", "dx": ev.value, "dy": 0})
+                            cb({"e": "scroll", "dx": ev.value, "dy": 0, "dev": dev.name})
 
     def stop(self):
         self._stop.set()
@@ -180,6 +180,35 @@ def create_source(settings: dict, with_motion: bool = False) -> InputSource:
     return EvdevSource()
 
 
+class _Suppression(threading.Event):
+    """threading.Event，set() 时记下时刻，clear() 时回调 PushToTalk._resume。"""
+
+    def __init__(self, on_clear):
+        super().__init__()
+        self._on_clear = on_clear
+        self.owner_set_at = 0.0
+
+    def set(self):
+        self.owner_set_at = time.time()
+        super().set()
+
+    def clear(self):
+        was_set = self.is_set()
+        super().clear()
+        if was_set:
+            try:
+                self._on_clear()
+            except Exception:  # noqa: BLE001
+                log.exception("恢复按住说话失败")
+
+
+def _key_label(name: str) -> str:
+    """日志里只写修饰键/功能键的名字，普通字符键一律写“其他键”，不把打字内容记进日志。"""
+    if name in keys.MODIFIER_NAMES or len(name) > 1 and not name.startswith("code_"):
+        return name
+    return "其他键" if len(name) == 1 else name
+
+
 # ------------------------------------------------------------------ 按住说话
 class PushToTalk:
     """按住触发键开始录音，松开结束。
@@ -192,6 +221,8 @@ class PushToTalk:
     on_ready(mode) 在按住满 min_hold 时调用（用于提示音），on_stop(valid, mode) 在松开时调用。
     """
 
+    STALE_HELD = 8.0
+
     def __init__(self, source: InputSource, trigger: str, min_hold: float,
                  on_start: Callable[[], None], on_ready: Callable[..., None],
                  on_stop: Callable[..., None], dictation_key: str | None = "alt"):
@@ -200,10 +231,12 @@ class PushToTalk:
         self.min_hold = min_hold
         self.dictation_key = dictation_key
         self.on_start, self.on_ready, self.on_stop = on_start, on_ready, on_stop
-        self.suppressed = threading.Event()  # 执行动作期间忽略输入
-        self.held: set[str] = set()          # 当前物理按住的键
+        # 执行动作/输入听写文字期间忽略输入；结束时如果 Ctrl 还按着，补上这次按键（见 _resume）
+        self.suppressed = _Suppression(self._resume)
+        self.held: dict[str, float] = {}     # 当前物理按住的键 -> 按下时刻
         self._active = False
         self._clean = True
+        self._why = ""                       # 本次为什么作废（写日志用）
         self._dictation = False
         self._t0 = 0.0
         self._timer: threading.Timer | None = None
@@ -227,22 +260,31 @@ class PushToTalk:
 
     def _on_event(self, ev: dict):
         kind = ev["e"]
+        now = time.time()
         if kind == "key_down":
-            self.held.add(ev["key"])
+            self.held.setdefault(ev["key"], now)
         elif kind == "key_up":
-            self.held.discard(ev["key"])
+            self.held.pop(ev["key"], None)
         if self.suppressed.is_set():
             return
         with self._lock:
             if kind == "key_down" and keys.trigger_matches(self.trigger, ev["key"]):
                 if not self._active:
-                    self._active, self._clean, self._t0 = True, True, time.time()
+                    self._active, self._clean, self._t0, self._why = True, True, now, ""
+                    # 无线键盘偶尔丢“松开”事件，那个键就会一直算作按着，之后每次按 Ctrl
+                    # 都被当成组合键而作废。按住超过 STALE_HELD 秒没动静的键当作已松开。
+                    for k, t in list(self.held.items()):
+                        if now - t > self.STALE_HELD and not keys.trigger_matches(self.trigger, k):
+                            log.info("忽略可能卡住的按键 %s（已“按住” %.0f 秒，多半是松开事件丢了）",
+                                     _key_label(k), now - t)
+                            self.held.pop(k, None)
                     self._dictation = any(self._is_dict_key(k) for k in self.held)
                     # 先按着别的键再按 Ctrl（比如 Shift+Ctrl），不算说话
                     others = [k for k in self.held
                               if not keys.trigger_matches(self.trigger, k) and not self._is_dict_key(k)]
                     if others:
                         self._clean = False
+                        self._why = "按下时还按着 " + "、".join(_key_label(k) for k in others)
                     self.on_start()
                     self._timer = threading.Timer(self.min_hold, self._ready)
                     self._timer.daemon = True
@@ -261,7 +303,39 @@ class PushToTalk:
                     self._dictation = True
                 return  # 听写键的按下/松开都不影响本次录音
             if self._active and kind in ("key_down", "btn_down", "scroll"):
+                if self._clean:
+                    what = (_key_label(ev["key"]) if kind == "key_down"
+                            else f"鼠标按钮 {ev.get('button')}" if kind == "btn_down" else "滚轮")
+                    self._why = f"按住期间有 {what}" + (f"（来自 {ev['dev']}）" if ev.get("dev") else "")
                 self._clean = False
+
+    def _resume(self):
+        """屏蔽刚结束时调用。
+
+        听写文字是一个字一个字打出来的，用户看到字出来就马上按下一次 Ctrl+Alt，
+        这时往往还在屏蔽期，Ctrl 的“按下”被忽略；等屏蔽结束 Ctrl 虽然还按着，却不会再有
+        “按下”事件，于是怎么按着都没反应，只能松开重按。现在屏蔽结束时如果 Ctrl 仍按着、
+        且是在屏蔽期间按下的，就当作此刻刚按下。
+        """
+        with self._lock:
+            if self._active:
+                return
+            pressed = [t for k, t in self.held.items() if keys.trigger_matches(self.trigger, k)]
+            if not pressed or max(pressed) < self.suppressed.owner_set_at:
+                return  # 没按着，或者屏蔽前就按着了（那是触发这次动作的那一下）
+            now = time.time()
+            self._active, self._clean, self._t0, self._why = True, True, now, ""
+            self._dictation = any(self._is_dict_key(k) for k in self.held)
+            others = [k for k in self.held
+                      if not keys.trigger_matches(self.trigger, k) and not self._is_dict_key(k)]
+            if others:
+                self._clean = False
+                self._why = "按下时还按着 " + "、".join(_key_label(k) for k in others)
+            log.info("上一段执行/输入刚结束时 %s 已按着，补上这次按键", self.trigger)
+            self.on_start()
+            self._timer = threading.Timer(self.min_hold, self._ready)
+            self._timer.daemon = True
+            self._timer.start()
 
     def _stop(self, valid: bool, mode: str):
         self.on_stop(valid, mode)
@@ -270,8 +344,11 @@ class PushToTalk:
         with self._lock:
             ok = self._active and self._clean
             mode = self.mode
+            why = self._why if self._active and not self._clean else ""
         if ok:
             self.on_ready(mode)
+        elif why:
+            log.info("按住了 %s 但本次作废，不录音：%s", self.trigger, why)
 
 
 # ------------------------------------------------------------------ 宏录制

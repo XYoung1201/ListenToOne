@@ -128,10 +128,11 @@ class BaseInjector:
             # wtype 自定义键表对 Xwayland 窗口无效（会打出乱码），X11 窗口用 xdotool
             cmd = ["xdotool", "type", "--delay", "10", text]
         elif st == "wayland" and shutil.which("wtype"):
-            # wtype 每次新建虚拟键盘、上传键表后立刻打字；Chromium 等客户端还没处理完新键表，
-            # 第一个字会被丢掉（树莓派实测“庆余年”→“余年”）。先停 150ms 再打字；
-            # “--” 防止以 - 开头的文本被当成参数。
-            cmd = ["wtype", "-s", "150", "--", text]
+            # wtype 每次新建一个虚拟键盘。合成器（labwc/wlroots）要等这个键盘发出第一个按键时
+            # 才把它的键表发给焦点窗口，Chromium 处理新键表是异步的，处理完之前到达的
+            # 一两个字会被丢掉。所以先按一下 Shift（不产生文字）触发键表切换，
+            # 等 250ms 让浏览器处理完，再打正文；“--” 防止以 - 开头的文本被当成参数。
+            cmd = ["wtype", "-P", "shift_l", "-p", "shift_l", "-s", "250", "--", text]
         elif st == "x11" and shutil.which("xdotool"):
             cmd = ["xdotool", "type", "--delay", "10", text]
         if cmd:

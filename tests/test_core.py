@@ -189,3 +189,37 @@ def test_ptt_modes():
     assert _ptt_run([(d, "ctrl_l"), (u, "ctrl_l")], min_hold=0.3)[0][0] is False
     # Shift+Ctrl 不算
     assert _ptt_run([(d, "shift_l"), (d, "ctrl_l"), 0.1, (u, "ctrl_l")])[0][0] is False
+
+
+def test_ptt_stale_held_key_is_dropped(caplog):
+    import logging
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.05, on_start=lambda: None, on_ready=lambda m: got.append(("ready", m)),
+                     on_stop=lambda v, m: got.append((v, m)))
+    ptt.held["shift_l"] = _t.time() - 60  # key_up for Shift was lost long ago
+    with caplog.at_level(logging.INFO, logger="listentoone.inputsrc"):
+        ptt._on_event({"e": "key_down", "key": "alt_l"})
+        ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+        _t.sleep(0.12)
+        ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+        _t.sleep(0.05)
+    assert ("ready", "dictation") in got and (True, "dictation") in got
+    assert "卡住" in caplog.text
+
+
+def test_ptt_logs_why_a_held_press_was_discarded(caplog):
+    import logging
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.05, on_start=lambda: None, on_ready=lambda m: got.append("ready"),
+                     on_stop=lambda v, m: None)
+    with caplog.at_level(logging.INFO, logger="listentoone.inputsrc"):
+        ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+        ptt._on_event({"e": "btn_down", "button": "other_0x110", "dev": "Pad"})
+        _t.sleep(0.12)
+        ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+    assert got == []
+    assert "鼠标按钮 other_0x110" in caplog.text and "Pad" in caplog.text

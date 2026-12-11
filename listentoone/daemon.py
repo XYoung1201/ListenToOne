@@ -68,6 +68,7 @@ class Daemon:
                               on_start=self._on_start, on_ready=self._on_ready,
                               on_stop=self._on_stop,
                               dictation_key=s.get("dictation_key", "alt") if self.dictation else None)
+        self.ptt.on_short = self._on_short
 
     # --- 回调
     def _on_start(self):
@@ -87,8 +88,14 @@ class Daemon:
         if self.cfg.settings.get("beep", True):
             audio.beep_dictate() if mode == "dictation" else audio.beep_start()
 
+    def _on_short(self, mode: str):
+        if self.cfg.settings.get("beep", True):
+            audio.beep_short()
+
     def _on_stop(self, valid: bool, mode: str = "command"):
-        clip = self.recorder.stop()
+        # 松键后再收一小段（release_tail，默认 0.4 秒），网络麦克风的声音比按键晚到
+        tail = float(self.cfg.settings.get("release_tail", 0.4)) if valid else 0.0
+        clip = self.recorder.stop(tail)
         live, self._live = self._live, None
         if mode == "dictation" and live:
             live.cancel()
@@ -223,10 +230,19 @@ class Daemon:
         notify("ListenToOne 已启动", f"按住 {trig} 说话", self.cfg.settings.get("notify", True))
         worker = threading.Thread(target=self._worker, daemon=True)
         worker.start()
+        last_beat = time.time()
         try:
             while True:
                 time.sleep(2)
                 self._reload_if_changed()
+                if time.time() - last_beat >= 3600:
+                    # 每小时一行：日志长时间一片空白时，能分清是“没人按”还是“按键根本没收到”
+                    st = self.ptt.stats
+                    log.info("心跳：过去一小时收到输入事件 %d 个，按下 %s %d 次，开始录音 %d 次；"
+                             "麦克风 %.1f 秒前有数据", st["events"], trig, st["presses"], st["ready"],
+                             self.recorder.data_age())
+                    self.ptt.stats = {"events": 0, "presses": 0, "ready": 0}
+                    last_beat = time.time()
         except KeyboardInterrupt:
             pass
         finally:

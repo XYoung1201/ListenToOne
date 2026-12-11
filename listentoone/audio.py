@@ -118,6 +118,8 @@ class Recorder:
         self._lock = threading.Lock()
         self._recording = False
         self._chunks: list[np.ndarray] = []
+        self._handoff: list[np.ndarray] = []
+        self._gen = 0
         self._listener = None
         self._pre = collections.deque(maxlen=max(1, int(preroll / self.BLOCK)))
         self.level = 0.0
@@ -266,18 +268,35 @@ class Recorder:
     def start(self, listener=None) -> None:
         """listener(chunk) 会在录音期间收到每个音频块（target_sr，int16），含预录部分。"""
         with self._lock:
-            self._chunks = list(self._pre)
+            self._gen += 1
+            if self._recording:
+                # 上一段还在收尾（见 stop 的 tail），把它交给收尾方，新的一段从它的末尾预录开始
+                self._handoff = self._chunks
+                self._chunks = list(self._chunks[-self._pre.maxlen:])
+            else:
+                self._chunks = list(self._pre)
             self._recording = True
             self._listener = listener
             if listener:
                 for c in self._chunks:
                     listener(resample(c, self.sr, self.target_sr))
 
-    def stop(self) -> np.ndarray:
+    def stop(self, tail: float = 0.0) -> np.ndarray:
+        """结束录音。tail>0 时松键后再多收 tail 秒：网络麦克风（RTP 抖动缓冲 + Wi-Fi）
+        的声音比按键晚 0.3–0.4 秒才到，立刻截断会把最后一两个字切掉。"""
         with self._lock:
-            self._recording = False
-            self._listener = None
-            chunks, self._chunks = self._chunks, []
+            gen = self._gen
+        end = time.monotonic() + max(0.0, tail)
+        while time.monotonic() < end and self._gen == gen:
+            time.sleep(0.02)
+        with self._lock:
+            if self._gen != gen:
+                # 收尾期间又按下了：上一段在 start() 里交接到了 _handoff
+                chunks, self._handoff = self._handoff, []
+            else:
+                self._recording = False
+                self._listener = None
+                chunks, self._chunks = self._chunks, []
         audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int16)
         return resample(audio, self.sr, self.target_sr)
 
@@ -463,6 +482,11 @@ def beep_dictate_stop():
 
 def beep_ok():
     play(np.concatenate([tone(660), tone(990)]), 22050)
+
+
+def beep_short():
+    """点按 Ctrl+Alt 太短：一声很轻的低音，提示要按住说话。"""
+    play(tone(440, 0.04, vol=0.15), 22050)
 
 
 def beep_fail():

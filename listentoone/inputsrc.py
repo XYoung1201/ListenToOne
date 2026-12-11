@@ -70,6 +70,11 @@ class PynputSource(InputSource):
                 l.stop()
 
 
+def _is_gamepad_button(code: int) -> bool:
+    """BTN_JOYSTICK/BTN_GAMEPAD 0x120–0x13f、BTN_DPAD 0x220–0x223、BTN_TRIGGER_HAPPY 0x2c0–0x2e7。"""
+    return 0x120 <= code <= 0x13F or 0x220 <= code <= 0x223 or 0x2C0 <= code <= 0x2E7
+
+
 class EvdevSource(InputSource):
     """直接读取 /dev/input/event*，Wayland 与无桌面环境都能用（用户需在 input 组）。"""
 
@@ -112,11 +117,32 @@ class EvdevSource(InputSource):
             log.warning("没有可读的输入设备，请确认当前用户在 input 组（sudo usermod -aG input $USER 后重新登录）")
 
     def start(self, cb):
-        self._thread = threading.Thread(target=self._loop, args=(cb,), daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(cb,), daemon=True, name="evdev")
         self._thread.start()
 
-    def _loop(self, cb):
+    def _run(self, cb):
+        while not self._stop.is_set():
+            try:
+                self._loop(cb)
+            except Exception:  # noqa: BLE001
+                log.exception("输入监听线程出错，1 秒后重启")
+                for d in list(self._devs.values()):
+                    try:
+                        d.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._devs.clear()
+                time.sleep(1)
+
+    def _loop(self, raw_cb):
         from evdev import ecodes as e
+
+        def cb(ev):
+            # 回调里出一次异常不能把整个监听线程带走（否则之后怎么按都没反应，日志也不再有任何记录）
+            try:
+                raw_cb(ev)
+            except Exception:  # noqa: BLE001
+                log.exception("处理输入事件出错（已忽略，继续监听）")
         btn_map = {e.BTN_LEFT: "left", e.BTN_RIGHT: "right", e.BTN_MIDDLE: "middle"}
         last_scan = 0.0
         while not self._stop.is_set():
@@ -150,7 +176,12 @@ class EvdevSource(InputSource):
                         if ev.code in btn_map:
                             cb({"e": "btn_down" if down else "btn_up", "button": btn_map[ev.code],
                                 "x": None, "y": None, "dev": dev.name})
-                        elif ev.code >= 0x100:  # 其他鼠标/手柄按钮
+                        elif _is_gamepad_button(ev.code):
+                            # 手柄按钮（Switch Pro 的 R/X/ZR 等）。PadDesk 把手柄键映射成 Ctrl/Alt 时，
+                            # 原始手柄按钮也会出现在这里，不能当成“Ctrl+单击”去作废这次按住。
+                            cb({"e": "pad_down" if down else "pad_up", "button": f"pad_0x{ev.code:x}",
+                                "dev": dev.name})
+                        elif ev.code >= 0x100:  # 其他鼠标按钮
                             cb({"e": "btn_down" if down else "btn_up", "button": f"other_0x{ev.code:x}",
                                 "x": None, "y": None, "dev": dev.name})
                         else:
@@ -250,6 +281,8 @@ class PushToTalk:
         self._t0 = 0.0
         self._dev = ""                       # 触发键来自哪个设备（写日志用）
         self._ignored_at = 0.0               # 屏蔽期间按下触发键的时刻
+        self.on_short: Callable[[str], None] | None = None   # 点按太短时（提示用户要按住）
+        self.stats = {"events": 0, "presses": 0, "ready": 0}
         self._timer: threading.Timer | None = None
         self._lock = threading.Lock()
 
@@ -272,6 +305,7 @@ class PushToTalk:
     def _on_event(self, ev: dict):
         kind = ev["e"]
         now = time.time()
+        self.stats["events"] += 1
         if kind == "key_down":
             self.held.setdefault(ev["key"], now)
         elif kind == "key_up":
@@ -317,6 +351,9 @@ class PushToTalk:
                     if self._clean and not valid:
                         log.info("%s 只按了 %.2f 秒，短于 %.2f 秒（min_hold），不算%s", self.trigger,
                                  dur, self.min_hold, f"（来自 {self._dev}）" if self._dev else "")
+                        if self._dictation and self.on_short:
+                            # Ctrl+Alt 点按一下：多半是想听写但没按住，给个提示音
+                            threading.Thread(target=self.on_short, args=(self.mode,), daemon=True).start()
                     threading.Thread(target=self._stop, args=(valid, self.mode), daemon=True).start()
                 return
             if self._active and kind in ("key_down", "key_up") and self._is_dict_key(ev["key"]):
@@ -358,6 +395,7 @@ class PushToTalk:
 
     def _begin(self):
         """开始一次按住（调用方持有 self._lock）。"""
+        self.stats["presses"] += 1
         t = time.time()
         try:
             self.on_start()
@@ -382,6 +420,7 @@ class PushToTalk:
         if ok:
             if late > 0.25:
                 log.warning("提示音比预期晚了 %.2f 秒（系统繁忙？）", late)
+            self.stats["ready"] += 1
             self.on_ready(mode)
         elif why:
             log.info("按住了 %s 但本次作废，不录音：%s", self.trigger, why)

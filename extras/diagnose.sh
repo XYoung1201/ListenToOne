@@ -34,6 +34,7 @@ printf '执行/输入期间按下又松开:    %s\n' "$(cnt '按下又松开')"
 printf '执行/输入结束后补上:        %s\n' "$(cnt '补上这次按键')"
 printf '开始录音/提示音变慢:        %s\n' "$(cnt '开始录音用了|提示音比预期晚')"
 printf '处理出错（Traceback）:      %s\n' "$(cnt 'Traceback|处理语音时出错')"
+grep -E '心跳' "$TMP" | tail -n 3
 grep -E '本次作废|短于|按下又松开|开始录音用了|提示音比预期晚' "$TMP" | tail -n 15
 pgrep -af 'listentoone' | grep -v diagnose || echo "!! ListenToOne 没在运行"
 

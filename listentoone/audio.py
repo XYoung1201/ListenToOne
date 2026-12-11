@@ -118,25 +118,82 @@ class Recorder:
         self._lock = threading.Lock()
         self._recording = False
         self._chunks: list[np.ndarray] = []
+        self._handoff: list[np.ndarray] = []
+        self._gen = 0
         self._listener = None
         self._pre = collections.deque(maxlen=max(1, int(preroll / self.BLOCK)))
         self.level = 0.0
+        self.last_data = time.monotonic()    # 最近一次收到音频块的时刻
+        self.reopens = 0
         self.stream = None
         self._proc: subprocess.Popen | None = None
+        self._closed = False
+        self._reopen_lock = threading.Lock()
         self.sr = samplerate
         self.backend = ""
+        self._pulse_source: str | None = None
         if isinstance(self.device, str) and self.device.startswith(PULSE_PREFIX):
-            self._open_pulse(self.device[len(PULSE_PREFIX):] or None)
+            self._pulse_source = self.device[len(PULSE_PREFIX):] or None
+            self._open_pulse(self._pulse_source)
         else:
             err = self._open_portaudio()
             if self.stream is None:
                 if self.device is None and pulse_available():
                     log.info("PortAudio 没有可用的默认麦克风，改用 PipeWire/Pulse 默认源")
                     self._open_pulse(None)
+                    self._pulse_source = None
                 else:
                     raise RuntimeError(f"无法打开麦克风（{err}），请检查 input_device 设置"
                                        "（listentoone devices 查看设备）")
         log.info("麦克风已打开: %s device=%s, %d Hz", self.backend, self.device, self.sr)
+        threading.Thread(target=self._watchdog, daemon=True, name="mic-watchdog").start()
+
+    # 麦克风流多久没有数据就重开。parec 进程退出（PipeWire 重启、网络麦克风源被重建）
+    # 或者卡住不再出数据时，原来只能重启整个服务。
+    STALL = 3.0
+
+    def data_age(self) -> float:
+        """距离上一次收到音频块过了多少秒。"""
+        return time.monotonic() - self.last_data
+
+    def _watchdog(self):
+        backoff = self.STALL
+        while not self._closed:
+            time.sleep(1.0)
+            age = self.data_age()
+            if age < self.STALL:
+                backoff = self.STALL
+                continue
+            if age < backoff:
+                continue
+            log.warning("麦克风 %.0f 秒没有送来数据（%s %s），重新打开", age, self.backend, self.device)
+            try:
+                self._reopen()
+            except Exception as e:  # noqa: BLE001
+                log.error("重新打开麦克风失败: %s", e)
+            backoff = min(backoff * 2, 60.0)
+
+    def _reopen(self):
+        with self._reopen_lock:
+            if self._closed:
+                return
+            self.reopens += 1
+            if self.backend == "pulse":
+                old, self._proc = self._proc, None
+                if old is not None:
+                    old.kill()
+                self._open_pulse(self._pulse_source)
+            else:
+                if self.stream is not None:
+                    try:
+                        self.stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.stream = None
+                err = self._open_portaudio()
+                if self.stream is None:
+                    raise RuntimeError(err)
+            log.info("麦克风已重新打开（第 %d 次）", self.reopens)
 
     def _open_portaudio(self):
         err = None
@@ -190,14 +247,15 @@ class Recorder:
             if len(buf) >= nbytes:
                 self._push(np.frombuffer(buf, dtype=np.int16).copy())
                 buf = b""
-        if self._proc is proc:
-            log.error("PipeWire/Pulse 录音进程意外退出: %s",
+        if self._proc is proc and not self._closed:
+            log.error("PipeWire/Pulse 录音进程意外退出（%s），看门狗会重新打开",
                       proc.stderr.read().decode("utf-8", "replace").strip())
 
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
         self._push(indata[:, 0].copy())
 
     def _push(self, data: np.ndarray):
+        self.last_data = time.monotonic()
         self.level = float(np.abs(data.astype(np.float32)).mean()) / 32768.0
         with self._lock:
             if self._recording:
@@ -210,18 +268,35 @@ class Recorder:
     def start(self, listener=None) -> None:
         """listener(chunk) 会在录音期间收到每个音频块（target_sr，int16），含预录部分。"""
         with self._lock:
-            self._chunks = list(self._pre)
+            self._gen += 1
+            if self._recording:
+                # 上一段还在收尾（见 stop 的 tail），把它交给收尾方，新的一段从它的末尾预录开始
+                self._handoff = self._chunks
+                self._chunks = list(self._chunks[-self._pre.maxlen:])
+            else:
+                self._chunks = list(self._pre)
             self._recording = True
             self._listener = listener
             if listener:
                 for c in self._chunks:
                     listener(resample(c, self.sr, self.target_sr))
 
-    def stop(self) -> np.ndarray:
+    def stop(self, tail: float = 0.0) -> np.ndarray:
+        """结束录音。tail>0 时松键后再多收 tail 秒：网络麦克风（RTP 抖动缓冲 + Wi-Fi）
+        的声音比按键晚 0.3–0.4 秒才到，立刻截断会把最后一两个字切掉。"""
         with self._lock:
-            self._recording = False
-            self._listener = None
-            chunks, self._chunks = self._chunks, []
+            gen = self._gen
+        end = time.monotonic() + max(0.0, tail)
+        while time.monotonic() < end and self._gen == gen:
+            time.sleep(0.02)
+        with self._lock:
+            if self._gen != gen:
+                # 收尾期间又按下了：上一段在 start() 里交接到了 _handoff
+                chunks, self._handoff = self._handoff, []
+            else:
+                self._recording = False
+                self._listener = None
+                chunks, self._chunks = self._chunks, []
         audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int16)
         return resample(audio, self.sr, self.target_sr)
 
@@ -236,6 +311,7 @@ class Recorder:
         return self._recording
 
     def close(self) -> None:
+        self._closed = True
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()
@@ -307,6 +383,21 @@ def _default_sink_suspended() -> bool:
     return _default_sink_state()[1] == "SUSPENDED"
 
 
+_last_sink = None
+
+
+def _note_sink(sink: str, state: str, query_secs: float) -> None:
+    """输出设备变了（比如 USB/蓝牙音箱断开、默认输出被切到 HDMI）就写一条日志。"""
+    global _last_sink
+    if sink != _last_sink:
+        log.info("提示音输出设备: %s（%s）", sink or "（查不到默认输出）", state or "?")
+        _last_sink = sink
+    if not sink:
+        log.warning("查不到默认输出设备，提示音可能放不出来（音箱断开了？）")
+    if query_secs > 0.5:
+        log.warning("查询输出设备状态用了 %.2f 秒，PipeWire 可能卡住了", query_secs)
+
+
 def wake_padding(sink: str, state: str) -> float:
     """播放前要垫多少秒静音，免得短促的提示音被输出设备“吃掉”。
 
@@ -329,19 +420,27 @@ def play(audio: np.ndarray, sr: int = TARGET_SR, blocking: bool = False) -> None
     比如蓝牙音箱），否则用 PortAudio。"""
     audio = np.asarray(audio, dtype=np.int16)
     if pulse_available():
-        pad = wake_padding(*_default_sink_state())
+        t0 = time.monotonic()
+        sink, state = _default_sink_state()
+        q = time.monotonic() - t0
+        _note_sink(sink, state, q)
+        pad = wake_padding(sink, state)
         if pad:
             audio = np.concatenate([np.zeros(int(sr * pad), np.int16), audio])
         try:
             p = subprocess.Popen(["pacat", "--playback", "--raw", "--format=s16le", f"--rate={sr}",
                                   "--channels=1", "--client-name=ListenToOne"],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+                                 stderr=subprocess.PIPE)
 
             def feed():
                 try:
-                    p.communicate(audio.tobytes(), timeout=60)
-                except Exception:  # noqa: BLE001
+                    _, err = p.communicate(audio.tobytes(), timeout=60)
+                    if p.returncode:
+                        log.warning("提示音播放失败（输出 %s，pacat 退出码 %s）: %s", sink or "?",
+                                    p.returncode, err.decode("utf-8", "replace").strip()[:200])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("提示音播放超时/出错（输出 %s）: %s", sink or "?", e)
                     p.kill()
             if blocking:
                 feed()
@@ -383,6 +482,11 @@ def beep_dictate_stop():
 
 def beep_ok():
     play(np.concatenate([tone(660), tone(990)]), 22050)
+
+
+def beep_short():
+    """点按 Ctrl+Alt 太短：一声很轻的低音，提示要按住说话。"""
+    play(tone(440, 0.04, vol=0.15), 22050)
 
 
 def beep_fail():

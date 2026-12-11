@@ -277,3 +277,154 @@ def test_wake_padding_for_bluetooth_and_suspended_sinks():
     assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "RUNNING") == 0
     assert wake_padding("alsa_output.hdmi-stereo", "SUSPENDED") == 0.4
     assert wake_padding("alsa_output.hdmi-stereo", "IDLE") == 0
+
+
+def test_ptt_logs_too_short_and_ignored_presses(caplog):
+    """没响的那几次要在日志里看得出原因：按太短，或者正在输入文字时按下又松开。"""
+    import logging
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    ptt = PushToTalk(None, "ctrl", 0.3, on_start=lambda: None, on_ready=lambda m: None,
+                     on_stop=lambda v, m: None, dictation_key="alt")
+    with caplog.at_level(logging.INFO, logger="listentoone.inputsrc"):
+        ptt._on_event({"e": "key_down", "key": "ctrl_l", "dev": "PadDesk"})
+        ptt._on_event({"e": "key_up", "key": "ctrl_l", "dev": "PadDesk"})
+        assert "短于" in caplog.text and "PadDesk" in caplog.text
+        ptt.suppressed.set()
+        ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+        _t.sleep(0.02)
+        ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+        ptt.suppressed.clear()
+    assert "按下又松开" in caplog.text
+
+
+def test_ptt_slow_on_start_does_not_delay_beep_further():
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.3, on_start=lambda: _t.sleep(0.2),
+                     on_ready=lambda m: got.append(_t.time()), on_stop=lambda v, m: None)
+    t0 = _t.time()
+    ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+    _t.sleep(0.25)
+    _t.sleep(0.2)
+    assert got and got[0] - t0 < 0.4
+
+
+def test_recorder_watchdog_reopens_stalled_mic(caplog):
+    import logging
+    import threading
+    import time as _t
+    from listentoone.audio import Recorder
+    r = Recorder.__new__(Recorder)
+    r._closed, r.backend, r.device = False, "pulse", "pulse:weather_mic"
+    r.last_data = _t.monotonic() - 10
+    calls = []
+
+    def fake_reopen():
+        calls.append(1)
+        r.last_data = _t.monotonic()
+    r._reopen = fake_reopen
+    r.STALL = 0.5
+    with caplog.at_level(logging.WARNING, logger="listentoone.audio"):
+        th = threading.Thread(target=r._watchdog, daemon=True)
+        th.start()
+        _t.sleep(1.3)
+        r._closed = True
+    assert calls == [1]
+    assert "没有送来数据" in caplog.text
+
+
+def test_sink_change_is_logged(caplog):
+    import logging
+    from listentoone import audio
+    audio._last_sink = None
+    with caplog.at_level(logging.INFO, logger="listentoone.audio"):
+        audio._note_sink("alsa_output.usb-speaker", "IDLE", 0.01)
+        audio._note_sink("alsa_output.usb-speaker", "IDLE", 0.01)
+        audio._note_sink("", "", 0.01)
+    assert caplog.text.count("提示音输出设备") == 2
+    assert "查不到默认输出" in caplog.text
+
+
+def test_gamepad_buttons_do_not_cancel_a_press():
+    """日志实测：27% 的按住被 Pro Controller 的 R/X/ZR（0x137/0x133/0x139）作废。"""
+    import time as _t
+    from listentoone.inputsrc import PushToTalk, _is_gamepad_button
+    assert _is_gamepad_button(0x137) and _is_gamepad_button(0x133) and _is_gamepad_button(0x139)
+    assert not _is_gamepad_button(0x110) and not _is_gamepad_button(0x112)
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.05, on_start=lambda: None, on_ready=lambda m: got.append(m),
+                     on_stop=lambda v, m: got.append((v, m)))
+    ptt._on_event({"e": "key_down", "key": "ctrl_l", "dev": "PadDesk"})
+    ptt._on_event({"e": "pad_down", "button": "pad_0x137", "dev": "Pro Controller"})
+    ptt._on_event({"e": "key_down", "key": "alt_l", "dev": "PadDesk"})
+    _t.sleep(0.12)
+    ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+    _t.sleep(0.05)
+    assert got == ["dictation", (True, "dictation")]
+
+
+def test_short_ctrl_alt_tap_gives_a_hint():
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    hints = []
+    ptt = PushToTalk(None, "ctrl", 0.3, on_start=lambda: None, on_ready=lambda m: None,
+                     on_stop=lambda v, m: None)
+    ptt.on_short = hints.append
+    ptt._on_event({"e": "key_down", "key": "ctrl_l"})        # 单独点 Ctrl：不提示
+    ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+    ptt._on_event({"e": "key_down", "key": "alt_l"})
+    ptt._on_event({"e": "key_down", "key": "ctrl_l"})        # 点按 Ctrl+Alt：提示
+    ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+    _t.sleep(0.05)
+    assert hints == ["dictation"]
+
+
+def _fake_recorder():
+    import collections
+    import threading
+    from listentoone.audio import Recorder
+    r = Recorder.__new__(Recorder)
+    r._lock = threading.Lock()
+    r._recording, r._chunks, r._handoff, r._gen, r._listener = False, [], [], 0, None
+    r._pre = collections.deque(maxlen=6)
+    r.sr = r.target_sr = 16000
+    r.level = 0.0
+    return r
+
+
+def test_recorder_keeps_tail_after_release():
+    """松键后还要再收一小段：网络麦克风的最后一个字比按键晚 0.3–0.4 秒才到。"""
+    import threading
+    import time as _t
+    import numpy as np
+    r = _fake_recorder()
+    r.start()
+    r._push(np.full(800, 1, np.int16))
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("clip", r.stop(0.2)))
+    th.start()
+    _t.sleep(0.05)
+    r._push(np.full(800, 2, np.int16))   # 松键之后才到的“最后一个字”
+    th.join()
+    assert out["clip"].size == 1600 and out["clip"][-1] == 2
+
+
+def test_recorder_new_press_during_tail_keeps_both_clips():
+    import threading
+    import time as _t
+    import numpy as np
+    r = _fake_recorder()
+    r.start()
+    r._push(np.full(800, 1, np.int16))
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("clip", r.stop(0.5)))
+    th.start()
+    _t.sleep(0.05)
+    r.start()                              # 收尾期间又按下了
+    th.join(1)
+    assert not th.is_alive() and out["clip"].size == 800
+    r._push(np.full(800, 3, np.int16))
+    second = r.stop()
+    assert second[-1] == 3 and r._recording is False

@@ -70,8 +70,17 @@ class PynputSource(InputSource):
                 l.stop()
 
 
+def _is_gamepad_button(code: int) -> bool:
+    """BTN_JOYSTICK/BTN_GAMEPAD 0x120–0x13f、BTN_DPAD 0x220–0x223、BTN_TRIGGER_HAPPY 0x2c0–0x2e7。"""
+    return 0x120 <= code <= 0x13F or 0x220 <= code <= 0x223 or 0x2C0 <= code <= 0x2E7
+
+
 class EvdevSource(InputSource):
     """直接读取 /dev/input/event*，Wayland 与无桌面环境都能用（用户需在 input 组）。"""
+
+    # 多久重新扫描一次 /dev/input。USB 键盘重新枚举、PadDesk 虚拟键盘重建时，
+    # 新设备要等下一次扫描才会被监听，间隔太长会让刚接回来的键盘“按了没反应”。
+    RESCAN = 1.0
 
     def __init__(self):
         self._stop = threading.Event()
@@ -96,25 +105,48 @@ class EvdevSource(InputSource):
             caps = d.capabilities()
             if e.EV_KEY in caps or e.EV_REL in caps:
                 self._devs[path] = d
-                log.debug("监听设备: %s (%s)", d.name, path)
+                log.info("输入设备接入: %s (%s)", d.name, path)
             else:
                 d.close()
         for path in list(self._devs):
             if path not in seen:
-                self._devs.pop(path).close()
+                d = self._devs.pop(path)
+                log.warning("输入设备断开: %s (%s)", d.name, path)
+                d.close()
         if not self._devs:
             log.warning("没有可读的输入设备，请确认当前用户在 input 组（sudo usermod -aG input $USER 后重新登录）")
 
     def start(self, cb):
-        self._thread = threading.Thread(target=self._loop, args=(cb,), daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(cb,), daemon=True, name="evdev")
         self._thread.start()
 
-    def _loop(self, cb):
+    def _run(self, cb):
+        while not self._stop.is_set():
+            try:
+                self._loop(cb)
+            except Exception:  # noqa: BLE001
+                log.exception("输入监听线程出错，1 秒后重启")
+                for d in list(self._devs.values()):
+                    try:
+                        d.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._devs.clear()
+                time.sleep(1)
+
+    def _loop(self, raw_cb):
         from evdev import ecodes as e
+
+        def cb(ev):
+            # 回调里出一次异常不能把整个监听线程带走（否则之后怎么按都没反应，日志也不再有任何记录）
+            try:
+                raw_cb(ev)
+            except Exception:  # noqa: BLE001
+                log.exception("处理输入事件出错（已忽略，继续监听）")
         btn_map = {e.BTN_LEFT: "left", e.BTN_RIGHT: "right", e.BTN_MIDDLE: "middle"}
         last_scan = 0.0
         while not self._stop.is_set():
-            if time.time() - last_scan > 3:
+            if time.time() - last_scan > self.RESCAN:
                 self._scan()
                 last_scan = time.time()
             if not self._devs:
@@ -130,8 +162,11 @@ class EvdevSource(InputSource):
                 path, dev = fds[fd]
                 try:
                     events = list(dev.read())
-                except OSError:
+                except OSError as err:
+                    log.warning("读取输入设备 %s 失败（%s），可能是 USB/蓝牙断开了，稍后重新扫描",
+                                dev.name, err)
                     self._devs.pop(path, None)
+                    last_scan = 0
                     continue
                 for ev in events:
                     if ev.type == e.EV_KEY:
@@ -141,7 +176,12 @@ class EvdevSource(InputSource):
                         if ev.code in btn_map:
                             cb({"e": "btn_down" if down else "btn_up", "button": btn_map[ev.code],
                                 "x": None, "y": None, "dev": dev.name})
-                        elif ev.code >= 0x100:  # 其他鼠标/手柄按钮
+                        elif _is_gamepad_button(ev.code):
+                            # 手柄按钮（Switch Pro 的 R/X/ZR 等）。PadDesk 把手柄键映射成 Ctrl/Alt 时，
+                            # 原始手柄按钮也会出现在这里，不能当成“Ctrl+单击”去作废这次按住。
+                            cb({"e": "pad_down" if down else "pad_up", "button": f"pad_0x{ev.code:x}",
+                                "dev": dev.name})
+                        elif ev.code >= 0x100:  # 其他鼠标按钮
                             cb({"e": "btn_down" if down else "btn_up", "button": f"other_0x{ev.code:x}",
                                 "x": None, "y": None, "dev": dev.name})
                         else:
@@ -239,6 +279,10 @@ class PushToTalk:
         self._why = ""                       # 本次为什么作废（写日志用）
         self._dictation = False
         self._t0 = 0.0
+        self._dev = ""                       # 触发键来自哪个设备（写日志用）
+        self._ignored_at = 0.0               # 屏蔽期间按下触发键的时刻
+        self.on_short: Callable[[str], None] | None = None   # 点按太短时（提示用户要按住）
+        self.stats = {"events": 0, "presses": 0, "ready": 0}
         self._timer: threading.Timer | None = None
         self._lock = threading.Lock()
 
@@ -261,16 +305,26 @@ class PushToTalk:
     def _on_event(self, ev: dict):
         kind = ev["e"]
         now = time.time()
+        self.stats["events"] += 1
         if kind == "key_down":
             self.held.setdefault(ev["key"], now)
         elif kind == "key_up":
             self.held.pop(ev["key"], None)
+        is_trigger = kind in ("key_down", "key_up") and keys.trigger_matches(self.trigger, ev["key"])
         if self.suppressed.is_set():
+            if is_trigger and kind == "key_down":
+                self._ignored_at = now
+                log.info("正在执行动作/输入文字，%s 的按下先记着，结束时还按着就补上", self.trigger)
+            elif is_trigger and self._ignored_at and not self._active:
+                log.info("%s 在执行动作/输入文字期间按下又松开了（%.2f 秒），这次没有触发",
+                         self.trigger, now - self._ignored_at)
+                self._ignored_at = 0.0
             return
         with self._lock:
-            if kind == "key_down" and keys.trigger_matches(self.trigger, ev["key"]):
+            if kind == "key_down" and is_trigger:
                 if not self._active:
                     self._active, self._clean, self._t0, self._why = True, True, now, ""
+                    self._dev = ev.get("dev") or ""
                     # 无线键盘偶尔丢“松开”事件，那个键就会一直算作按着，之后每次按 Ctrl
                     # 都被当成组合键而作废。按住超过 STALE_HELD 秒没动静的键当作已松开。
                     for k, t in list(self.held.items()):
@@ -285,17 +339,21 @@ class PushToTalk:
                     if others:
                         self._clean = False
                         self._why = "按下时还按着 " + "、".join(_key_label(k) for k in others)
-                    self.on_start()
-                    self._timer = threading.Timer(self.min_hold, self._ready)
-                    self._timer.daemon = True
-                    self._timer.start()
+                    self._begin()
                 return
-            if kind == "key_up" and keys.trigger_matches(self.trigger, ev["key"]):
+            if kind == "key_up" and is_trigger:
                 if self._active:
                     self._active = False
                     if self._timer:
                         self._timer.cancel()
-                    valid = self._clean and (time.time() - self._t0) >= self.min_hold
+                    dur = now - self._t0
+                    valid = self._clean and dur >= self.min_hold
+                    if self._clean and not valid:
+                        log.info("%s 只按了 %.2f 秒，短于 %.2f 秒（min_hold），不算%s", self.trigger,
+                                 dur, self.min_hold, f"（来自 {self._dev}）" if self._dev else "")
+                        if self._dictation and self.on_short:
+                            # Ctrl+Alt 点按一下：多半是想听写但没按住，给个提示音
+                            threading.Thread(target=self.on_short, args=(self.mode,), daemon=True).start()
                     threading.Thread(target=self._stop, args=(valid, self.mode), daemon=True).start()
                 return
             if self._active and kind in ("key_down", "key_up") and self._is_dict_key(ev["key"]):
@@ -331,11 +389,24 @@ class PushToTalk:
             if others:
                 self._clean = False
                 self._why = "按下时还按着 " + "、".join(_key_label(k) for k in others)
+            self._ignored_at = 0.0
             log.info("上一段执行/输入刚结束时 %s 已按着，补上这次按键", self.trigger)
+            self._begin()
+
+    def _begin(self):
+        """开始一次按住（调用方持有 self._lock）。"""
+        self.stats["presses"] += 1
+        t = time.time()
+        try:
             self.on_start()
-            self._timer = threading.Timer(self.min_hold, self._ready)
-            self._timer.daemon = True
-            self._timer.start()
+        except Exception:  # noqa: BLE001
+            log.exception("开始录音失败")
+        cost = time.time() - t
+        if cost > 0.15:
+            log.warning("开始录音用了 %.2f 秒（正常应在 0.05 秒内），这段时间按键事件会排队", cost)
+        self._timer = threading.Timer(max(0.0, self.min_hold - cost), self._ready)
+        self._timer.daemon = True
+        self._timer.start()
 
     def _stop(self, valid: bool, mode: str):
         self.on_stop(valid, mode)
@@ -345,7 +416,11 @@ class PushToTalk:
             ok = self._active and self._clean
             mode = self.mode
             why = self._why if self._active and not self._clean else ""
+            late = time.time() - self._t0 - self.min_hold
         if ok:
+            if late > 0.25:
+                log.warning("提示音比预期晚了 %.2f 秒（系统繁忙？）", late)
+            self.stats["ready"] += 1
             self.on_ready(mode)
         elif why:
             log.info("按住了 %s 但本次作废，不录音：%s", self.trigger, why)

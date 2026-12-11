@@ -81,6 +81,9 @@ class Daemon:
 
     def _on_ready(self, mode: str = "command"):
         log.info("✍ 正在听写……" if mode == "dictation" else "🎤 正在听……")
+        age = self.recorder.data_age()
+        if age > 1.0:
+            log.warning("麦克风已经 %.1f 秒没有送来数据，这次多半录不到声音（网络麦克风断了？）", age)
         if self.cfg.settings.get("beep", True):
             audio.beep_dictate() if mode == "dictation" else audio.beep_start()
 

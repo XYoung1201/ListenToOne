@@ -277,3 +277,71 @@ def test_wake_padding_for_bluetooth_and_suspended_sinks():
     assert wake_padding("bluez_output.08_F0_B6_65_88_55.1", "RUNNING") == 0
     assert wake_padding("alsa_output.hdmi-stereo", "SUSPENDED") == 0.4
     assert wake_padding("alsa_output.hdmi-stereo", "IDLE") == 0
+
+
+def test_ptt_logs_too_short_and_ignored_presses(caplog):
+    """没响的那几次要在日志里看得出原因：按太短，或者正在输入文字时按下又松开。"""
+    import logging
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    ptt = PushToTalk(None, "ctrl", 0.3, on_start=lambda: None, on_ready=lambda m: None,
+                     on_stop=lambda v, m: None, dictation_key="alt")
+    with caplog.at_level(logging.INFO, logger="listentoone.inputsrc"):
+        ptt._on_event({"e": "key_down", "key": "ctrl_l", "dev": "PadDesk"})
+        ptt._on_event({"e": "key_up", "key": "ctrl_l", "dev": "PadDesk"})
+        assert "短于" in caplog.text and "PadDesk" in caplog.text
+        ptt.suppressed.set()
+        ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+        _t.sleep(0.02)
+        ptt._on_event({"e": "key_up", "key": "ctrl_l"})
+        ptt.suppressed.clear()
+    assert "按下又松开" in caplog.text
+
+
+def test_ptt_slow_on_start_does_not_delay_beep_further():
+    import time as _t
+    from listentoone.inputsrc import PushToTalk
+    got = []
+    ptt = PushToTalk(None, "ctrl", 0.3, on_start=lambda: _t.sleep(0.2),
+                     on_ready=lambda m: got.append(_t.time()), on_stop=lambda v, m: None)
+    t0 = _t.time()
+    ptt._on_event({"e": "key_down", "key": "ctrl_l"})
+    _t.sleep(0.25)
+    _t.sleep(0.2)
+    assert got and got[0] - t0 < 0.4
+
+
+def test_recorder_watchdog_reopens_stalled_mic(caplog):
+    import logging
+    import threading
+    import time as _t
+    from listentoone.audio import Recorder
+    r = Recorder.__new__(Recorder)
+    r._closed, r.backend, r.device = False, "pulse", "pulse:weather_mic"
+    r.last_data = _t.monotonic() - 10
+    calls = []
+
+    def fake_reopen():
+        calls.append(1)
+        r.last_data = _t.monotonic()
+    r._reopen = fake_reopen
+    r.STALL = 0.5
+    with caplog.at_level(logging.WARNING, logger="listentoone.audio"):
+        th = threading.Thread(target=r._watchdog, daemon=True)
+        th.start()
+        _t.sleep(1.3)
+        r._closed = True
+    assert calls == [1]
+    assert "没有送来数据" in caplog.text
+
+
+def test_sink_change_is_logged(caplog):
+    import logging
+    from listentoone import audio
+    audio._last_sink = None
+    with caplog.at_level(logging.INFO, logger="listentoone.audio"):
+        audio._note_sink("alsa_output.usb-speaker", "IDLE", 0.01)
+        audio._note_sink("alsa_output.usb-speaker", "IDLE", 0.01)
+        audio._note_sink("", "", 0.01)
+    assert caplog.text.count("提示音输出设备") == 2
+    assert "查不到默认输出" in caplog.text

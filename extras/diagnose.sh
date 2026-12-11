@@ -6,7 +6,7 @@ H=${1:-24}
 LOG=${LISTENTOONE_LOG:-$HOME/.local/state/listentoone.log}
 MIC_PI=${MIC_PI:-10.0.0.17}
 sec() { printf '\n===== %s =====\n' "$1"; }
-cnt() { grep -cE "$1" "$TMP" 2>/dev/null || echo 0; }
+cnt() { local n; n=$(grep -cE "$1" "$TMP" 2>/dev/null); echo "${n:-0}"; }
 
 TMP=$(mktemp); trap 'rm -f "$TMP"' EXIT
 # 日志只有时分秒，按行数近似取最近一段
